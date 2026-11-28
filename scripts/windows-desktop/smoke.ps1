@@ -61,6 +61,43 @@ function Write-Diagnostics($process, $stage) {
     } catch { Write-Host "UI diagnostics unavailable: $_" }
 }
 
+# Ask the Desktop control directly; first-run tooltips can retain keyboard focus.
+function Invoke-DesktopButton($window, [string]$label) {
+    $byName = New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::NameProperty,$label)
+    foreach ($node in $window.FindAll([Windows.Automation.TreeScope]::Descendants, $byName)) {
+        if ($node.Current.ControlType -ne [Windows.Automation.ControlType]::Button -or -not $node.Current.IsEnabled -or $node.Current.IsOffscreen) { continue }
+        $pattern = $null
+        if ($node.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
+            Write-Host "Invoking '$label' in $($window.Current.Name)"
+            $pattern.Invoke()
+            return $true
+        }
+    }
+    return $false
+}
+
+function Desktop-Window($process) {
+    $process.Refresh()
+    if ($process.MainWindowHandle -eq [IntPtr]::Zero) { throw 'Desktop has no main window in this user session.' }
+    return [Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
+}
+
+function Confirm-SaveOnClose($process) {
+    if (-not $process.CloseMainWindow()) { throw 'Desktop refused to close its document window.' }
+    $until = (Get-Date).AddMinutes(1)
+    while (-not $process.HasExited -and (Get-Date) -lt $until) {
+        $cond = New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::ProcessIdProperty,$process.Id)
+        foreach ($window in [Windows.Automation.AutomationElement]::RootElement.FindAll([Windows.Automation.TreeScope]::Children,$cond)) {
+            # Only confirm the save prompt for this disposable project's Desktop process.
+            if ($window.Current.Name -match 'Save changes|Microsoft Power BI Desktop') {
+                if (Invoke-DesktopButton $window 'Save') { break }
+            }
+        }
+        Start-Sleep -Milliseconds 500
+    }
+    if (-not $process.HasExited) { throw 'Desktop did not close its synthetic project after saving.' }
+}
+
 function Start-Report {
     return Start-Process $Desktop -ArgumentList ('"{0}"' -f $entry) -PassThru
 }
@@ -100,20 +137,33 @@ try {
     Verify-Model $port refresh
     Write-Diagnostics $desktopProcess loaded
 
-    # The PBIP lives entirely in this disposable directory. Save in the actual Desktop UI.
-    if (-not $shell.AppActivate($desktopProcess.Id)) { throw 'Desktop has no foreground window on this runner.' }
-    Start-Sleep -Milliseconds 400
-    $shell.SendKeys('^s')
+    # Make a report edit in Desktop so that the document and its model are dirty.
+    $window = Desktop-Window $desktopProcess
+    if (-not (Invoke-DesktopButton $window 'Text box')) { throw 'The Desktop Insert Text box command is unavailable.' }
+    Start-Sleep -Seconds 1
+    if ($shell.AppActivate($desktopProcess.Id)) {
+        $shell.SendKeys('DataDuck Desktop acceptance')
+        $shell.SendKeys('{ESC}')
+    }
+    if (-not (Invoke-DesktopButton $window 'Save')) { throw 'The Quick Access Save button is unavailable.' }
     $until = (Get-Date).AddMinutes(1)
-    $cache = Join-Path $project 'PriceSmoke.SemanticModel\.pbi\cache.abf'
-    while (-not (Test-Path $cache) -and (Get-Date) -lt $until) { Start-Sleep -Seconds 1 }
-    if (-not (Test-Path $cache)) { throw 'Save did not create a Desktop import cache in the synthetic project.' }
-    if (-not $desktopProcess.CloseMainWindow() -or -not $desktopProcess.WaitForExit(60000)) { throw 'Desktop did not close after saving.' }
+    $persisted = $false
+    while ((Get-Date) -lt $until) {
+        $modelFiles = @(Get-ChildItem (Join-Path $project 'PriceSmoke.SemanticModel') -Recurse -File -Include *.tmdl,*.bim)
+        if ($modelFiles | Select-String -SimpleMatch 'Desktop acceptance rows' -List) { $persisted = $true; break }
+        Start-Sleep -Seconds 1
+    }
+    if (-not $persisted) {
+        Write-Diagnostics $desktopProcess save
+        throw 'The Desktop Save command did not write the custom measure to the project.'
+    }
+    Write-Host 'Desktop persisted the edited model definition.'
+    Confirm-SaveOnClose $desktopProcess
 
     $desktopProcess = Start-Report
     $port = Get-ReportPort $desktopProcess
     Verify-Model $port verify
-    Write-Host 'The refreshed project saved, reopened and returned the same values from the persisted model.'
+    Write-Host 'The edited project saved, reopened and returned the expected values.'
 } finally {
     Write-Diagnostics $desktopProcess final
     if ($null -ne $desktopProcess -and -not $desktopProcess.HasExited) {

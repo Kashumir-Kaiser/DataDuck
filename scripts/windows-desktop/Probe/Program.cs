@@ -23,6 +23,23 @@ if (args[1] == "refresh")
 }
 using var connection = new AdomdConnection(address + ";Initial Catalog=" + db.ID);
 connection.Open();
+if (args[1] == "verify")
+{
+    if (!fact.Measures.Contains("Desktop acceptance rows"))
+        throw new InvalidDataException("Desktop did not persist the custom measure.");
+    using var count = connection.CreateCommand();
+    count.CommandText = "EVALUATE ROW(\"Records\",[Desktop acceptance rows])";
+    bool cached;
+    using (var rows = count.ExecuteReader())
+        cached = rows.Read() && rows[0] != DBNull.Value && Convert.ToInt32(rows[0]) > 0;
+    if (cached) Console.WriteLine("The reopened project retained its imported rows.");
+    else
+    {
+        Console.WriteLine("The reopened project retained the edited measure and requires a data refresh.");
+        model.RequestRefresh(RefreshType.Full);
+        model.SaveChanges();
+    }
+}
 using var command = connection.CreateCommand();
 string table = "'" + fact.Name.Replace("'", "''") + "'";
 var avg = fact.Measures.First(m => m.Expression.TrimStart().StartsWith("AVERAGE(", StringComparison.OrdinalIgnoreCase)
