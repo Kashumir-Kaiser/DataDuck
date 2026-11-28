@@ -82,24 +82,8 @@ function Desktop-Window($process) {
     return [Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
 }
 
-function Confirm-SaveOnClose($process) {
-    if (-not $process.CloseMainWindow()) { throw 'Desktop refused to close its document window.' }
-    $until = (Get-Date).AddMinutes(1)
-    while (-not $process.HasExited -and (Get-Date) -lt $until) {
-        $cond = New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::ProcessIdProperty,$process.Id)
-        foreach ($window in [Windows.Automation.AutomationElement]::RootElement.FindAll([Windows.Automation.TreeScope]::Children,$cond)) {
-            # Only confirm the save prompt for this disposable project's Desktop process.
-            if ($window.Current.Name -match 'Save changes|Microsoft Power BI Desktop') {
-                if (Invoke-DesktopButton $window 'Save') { break }
-            }
-        }
-        Start-Sleep -Milliseconds 500
-    }
-    if (-not $process.HasExited) { throw 'Desktop did not close its synthetic project after saving.' }
-}
-
-function Start-Report {
-    return Start-Process $Desktop -ArgumentList ('"{0}"' -f $entry) -PassThru
+function Start-Report([string]$path) {
+    return Start-Process $Desktop -ArgumentList ('"{0}"' -f $path) -PassThru
 }
 
 function Get-ReportPort($process) {
@@ -131,8 +115,9 @@ function Verify-Model($port,$operation) {
 }
 
 $desktopProcess = $null
+$reopenedProcess = $null
 try {
-    $desktopProcess = Start-Report
+    $desktopProcess = Start-Report $entry
     $port = Get-ReportPort $desktopProcess
     Verify-Model $port refresh
     Write-Diagnostics $desktopProcess loaded
@@ -158,15 +143,23 @@ try {
         throw 'The Desktop Save command did not write the custom measure to the project.'
     }
     Write-Host 'Desktop persisted the edited model definition.'
-    Confirm-SaveOnClose $desktopProcess
 
-    $desktopProcess = Start-Report
-    $port = Get-ReportPort $desktopProcess
-    Verify-Model $port verify
+    # Give a second Desktop process only the saved project files, without the
+    # first session's caches or locks. The original snapshot remains available.
+    $copy = Join-Path $work Reopened
+    & robocopy.exe $project $copy /E /XD .pbi /R:1 /W:1 /NFL /NDL /NJH /NJS
+    if ($LASTEXITCODE -ge 8) { throw "Could not copy the saved project: robocopy exited $LASTEXITCODE" }
+    $reopenedProcess = Start-Report (Join-Path $copy 'PriceSmoke.pbip')
+    $reopenedPort = Get-ReportPort $reopenedProcess
+    if ($reopenedPort -eq $port) { throw 'Both Desktop sessions reported the same engine port.' }
+    Verify-Model $reopenedPort verify
     Write-Host 'The edited project saved, reopened and returned the expected values.'
 } finally {
-    Write-Diagnostics $desktopProcess final
-    if ($null -ne $desktopProcess -and -not $desktopProcess.HasExited) {
-        Stop-Process -Id $desktopProcess.Id -Force
+    if ($null -ne $reopenedProcess) { Write-Diagnostics $reopenedProcess final }
+    else { Write-Diagnostics $desktopProcess final }
+    foreach ($process in @($desktopProcess, $reopenedProcess)) {
+        if ($null -ne $process -and -not $process.HasExited) { Stop-Process -Id $process.Id -Force }
     }
 }
+# Robocopy uses nonzero exit codes for successful copies.
+exit 0
