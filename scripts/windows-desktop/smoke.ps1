@@ -38,6 +38,17 @@ function Write-Diagnostics($process, $stage) {
         Out-File (Join-Path $diagnostics "$stage-processes.txt")
     if ($null -eq $process -or $process.HasExited) { return }
     try {
+        Add-Type -AssemblyName System.Drawing
+        Add-Type -AssemblyName System.Windows.Forms
+        $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+        $bitmap = New-Object System.Drawing.Bitmap $bounds.Width,$bounds.Height
+        $g = [System.Drawing.Graphics]::FromImage($bitmap)
+        try {
+            $g.CopyFromScreen($bounds.Location,[System.Drawing.Point]::Empty,$bounds.Size)
+            $bitmap.Save((Join-Path $diagnostics "$stage-screen.png"))
+        } finally { $g.Dispose(); $bitmap.Dispose() }
+    } catch { Write-Host "Screenshot unavailable: $_" }
+    try {
         $cond = New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::ProcessIdProperty,$process.Id)
         $windows = [Windows.Automation.AutomationElement]::RootElement.FindAll([Windows.Automation.TreeScope]::Children,$cond)
         foreach ($win in $windows) {
@@ -73,14 +84,13 @@ function Verify-Model($port,$operation) {
     # The engine can listen before the Desktop client has opened its database.
     $until = (Get-Date).AddMinutes(2)
     $probeLog = Join-Path $diagnostics "probe-$operation.log"
+    $probeError = Join-Path $diagnostics "probe-$operation.stderr.log"
     while ((Get-Date) -lt $until) {
-        $out = & dotnet $probeDll $port $operation 2>&1
-        $code = $LASTEXITCODE
-        $out | Out-File $probeLog
-        if ($code -eq 0) { $out | Write-Host; return }
+        $run = Start-Process dotnet -ArgumentList ('"{0}" {1} {2}' -f $probeDll,$port,$operation) -Wait -PassThru -NoNewWindow -RedirectStandardOutput $probeLog -RedirectStandardError $probeError
+        if ($run.ExitCode -eq 0) { Get-Content $probeLog | Write-Host; return }
         Start-Sleep -Seconds 3
     }
-    throw ("The live model probe failed: " + (Get-Content -Raw $probeLog))
+    throw ("The live model probe failed: " + (Get-Content -Raw $probeError))
 }
 
 $desktopProcess = $null

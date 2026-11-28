@@ -15,12 +15,29 @@ if (args[1] == "refresh")
 {
     model.RequestRefresh(RefreshType.Full);
     model.SaveChanges();
+    if (!fact.Measures.Contains("Desktop acceptance rows"))
+    {
+        fact.Measures.Add(new Microsoft.AnalysisServices.Tabular.Measure { Name = "Desktop acceptance rows", Expression = $"COUNTROWS('{fact.Name.Replace("'", "''")}')" });
+        model.SaveChanges();
+    }
 }
 using var connection = new AdomdConnection(address + ";Initial Catalog=" + db.ID);
 connection.Open();
 using var command = connection.CreateCommand();
 string table = "'" + fact.Name.Replace("'", "''") + "'";
-command.CommandText = $"EVALUATE ROW(\"Total\",COUNTROWS({table}),\"Ford\",CALCULATE(COUNTROWS({table}),{table}[Make]=\"Ford\"),\"FordMean\",CALCULATE(AVERAGE({table}[Selling_Price]),{table}[Make]=\"Ford\"))";
+var avg = fact.Measures.First(m => m.Expression.TrimStart().StartsWith("AVERAGE(", StringComparison.OrdinalIgnoreCase)
+                                && m.Expression.Contains("[Selling_Price]"));
+string price = "[" + avg.Name.Replace("]", "]]") + "]";
+// Exercise the generated dimension-to-fact relationship used for cross-filtering.
+var maker = model.Relationships.OfType<SingleColumnRelationship>().Where(r => r.FromTable == fact)
+    .Select(r => "'" + r.ToTable.Name.Replace("'", "''") + "'")
+    .First(d => {
+        using var check = connection.CreateCommand();
+        check.CommandText = $"EVALUATE FILTER(VALUES({d}[Label]), {d}[Label]=\"Ford\")";
+        using var result = check.ExecuteReader();
+        return result.Read();
+    });
+command.CommandText = $"EVALUATE ROW(\"Total\",[Desktop acceptance rows],\"Ford\",CALCULATE(COUNTROWS({table}),{maker}[Label]=\"Ford\"),\"FordMean\",CALCULATE({price},{maker}[Label]=\"Ford\"))";
 using var reader = command.ExecuteReader();
 if (!reader.Read() || Convert.ToInt32(reader[0]) != 16 || Convert.ToInt32(reader[1]) != 8 || Convert.ToDecimal(reader[2]) != 170m)
     throw new InvalidDataException("The refreshed Desktop model returned incorrect counts or average selling price.");
