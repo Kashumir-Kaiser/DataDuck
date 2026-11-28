@@ -137,6 +137,17 @@ The default HTML cap is 32 MiB. The writer drops samples and then diagnostic exa
 | 1 | Processing failed. The previous dashboard is preserved. |
 | 64 | Invalid command line or configuration. |
 
+### Measured Power BI export cost
+
+These Linux release measurements cover DataDuck through snapshot publication. Each median uses three runs on the same input. Desktop refresh runs separately.
+
+| Input | Records | Median PBIP export | Peak resident memory across the three runs |
+|---|---:|---:|---:|
+| 1.100 GB CSV | 1,000,000 | 8.85 s | 42.5 MB |
+| 1.098 GB XLSX with distinct long strings | 258,672 | 16.54 s | 41.0 MB |
+
+The test wrote every accepted row, verified source and profile counts, and checked that the original inputs were ingested once. Additional Linux tests exercised 900 MB delimited inputs spread across 128 files, highly unique and repeated values, a compressed worksheet expanding to 1.10 GB, and an 8,192-column sparse worksheet.
+
 ## Build and verify
 
 Use current stable 64-bit Rust. Building requires Cargo and the native toolchain for the target. Running the finished CLI requires only the executable. uPlot 1.6.32 and its MIT license are vendored under `assets/` and included in the report.
