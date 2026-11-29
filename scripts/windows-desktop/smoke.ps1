@@ -26,8 +26,8 @@ for ($i=0; $i -lt 16; $i++) {
     $rows += "$make,$(100 + 10 * $i),$(2000 + $i)"
 }
 [IO.File]::WriteAllLines($fixture, $rows)
-& $exe powerbi export $fixture -o $project
-if ($LASTEXITCODE -ne 0) { throw "DataDuck export exited $LASTEXITCODE" }
+python "$PSScriptRoot/launcher.py" --exe $exe --desktop-fixture $fixture --output (Join-Path $diagnostics launcher.json)
+if ($LASTEXITCODE -ne 0) { throw "DataDuck launcher export exited $LASTEXITCODE" }
 $currentUser = [Security.Principal.WindowsIdentity]::GetCurrent()
 Write-Host "Desktop $((Get-Item $Desktop).VersionInfo.ProductVersion), session $([Diagnostics.Process]::GetCurrentProcess().SessionId), interactive $([Environment]::UserInteractive), system account $($currentUser.IsSystem)"
 if ($currentUser.IsSystem) { throw 'Power BI Desktop with WebView2 is unsupported under the Windows SYSTEM account.' }

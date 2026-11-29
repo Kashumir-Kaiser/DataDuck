@@ -184,14 +184,14 @@ def verify_picker(page, pid, work):
     page.locator('#choose:enabled').wait_for()
 
 
-def gui_run(playwright, exe, inputs, expected, case, move_input=False):
+def gui_run(playwright, exe, inputs, expected, case, move_input=False, desktop_fixture=None):
     child,page,startup = open_page(playwright,exe)
     job = None
     try:
         job = Job(child.pid)
         if move_input:
             verify_picker(page,child.pid,inputs.parent)
-        files = sorted(inputs.iterdir())
+        files = [desktop_fixture] if desktop_fixture else sorted(inputs.iterdir())
         pick(page,child.pid,files)
         page.locator('#name').fill('Prices')
         page.locator('#create:enabled').wait_for()
@@ -211,11 +211,13 @@ def gui_run(playwright, exe, inputs, expected, case, move_input=False):
             expect(page.locator('#projectError')).to_contain_text('already exists')
             assert html.is_file()
             (inputs/'PricesBI').rmdir()
+        project_name = 'PriceSmoke' if desktop_fixture else 'PricesBI'
+        page.locator('#projectName').fill(project_name)
         start = time.perf_counter()
         page.locator('#createProject').click()
         page.locator('#openProject').wait_for(timeout=3*60*60*1000 if case else 45000)
         project_time = time.perf_counter()-start
-        assert (inputs/'PricesBI/PricesBI.pbip').is_file()
+        assert (inputs/project_name/(project_name+'.pbip')).is_file()
         scratch = page.evaluate('published.peak_scratch_bytes')
         assert scratch > 0
         page.locator('#newReport').click()
@@ -243,6 +245,7 @@ def main():
     parser.add_argument('--output',required=True,type=Path)
     parser.add_argument('--benchmark',action='store_true')
     parser.add_argument('--baseline',type=Path)
+    parser.add_argument('--desktop-fixture',type=Path,help='The 16-row sales fixture from the Desktop save/reopen check.')
     parser.add_argument('--work-dir',type=Path)
     args = parser.parse_args()
     if args.benchmark:
@@ -258,7 +261,10 @@ def main():
         exe = bin_dir/'dataduck.exe'
         shutil.copyfile(args.exe,exe)
         print('Testing an empty-folder executable', flush=True)
-        if not args.benchmark:
+        if args.desktop_fixture:
+            src = args.desktop_fixture.resolve()
+            results['runs'].append(gui_run(playwright,exe,src.parent,16,None,desktop_fixture=src))
+        elif not args.benchmark:
             inputs = root/'inputs'
             inputs.mkdir()
             (inputs/'January.csv').write_text('Make,Price\nAlpha,2\nBeta,4\nGamma,6\n')
