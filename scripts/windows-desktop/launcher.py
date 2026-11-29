@@ -43,7 +43,7 @@ class Job:
         self.peak_private_ws = 0
         self.kinds = set()
         self.peak_scratch = 0
-        self.scratch = Path(os.environ['LOCALAPPDATA'])/'com.kashumirkaiser.dataduck'/'sessions' 
+        self.scratch = Path(os.environ['LOCALAPPDATA'])/'com.kashumirkaiser.dataduck'/'sessions'
         self.problem = None
         self.worker = threading.Thread(target=self.sample, daemon=True)
         self.worker.start()
@@ -194,7 +194,7 @@ def verify_picker(app, work):
         type_selection(dialog,[path])
         alert = Desktop(backend='win32').window(process=app.process.pid,title='DataDuck',class_name='#32770')
         alert.wait('visible',timeout=10)
-        alert.child_window(control_id=1).post_message(0x00F5)
+        alert.child_window(title='OK',class_name='Button').post_message(0x00F5)
         alert.wait_not('visible')
         dialog.wait('visible')
     type_selection(dialog,[good])
@@ -257,6 +257,12 @@ def gui_run(exe, inputs, expected, case, move_input=False, desktop_fixture=None)
         app.button('Choose files').wait('visible enabled')
         metrics = job.finish()
         job = None
+        app.log.seek(0)
+        peak = re.search(rb'Peak session scratch: (\d+) bytes',app.log.read())
+        if peak:
+            metrics['peak_scratch_bytes'] = int(peak[1])
+        if case and not peak:
+            raise ValueError('Missing engine scratch high-water mark')
         return dict(startup_seconds=app.startup,html_seconds=html_time,powerbi_seconds=project_time,**metrics)
     except BaseException:
         app.diagnostics()
@@ -322,7 +328,7 @@ def main():
                         records.append(row)
                     medians = {k:statistics.median(r[k] for r in records)
                                for k in ['startup_seconds','html_seconds','powerbi_seconds','baseline_html_seconds',
-                                         'peak_aggregate_commit','sampled_peak_simultaneous_private_working_set','sampled_peak_scratch_bytes']}
+                                         'peak_aggregate_commit','sampled_peak_simultaneous_private_working_set','peak_scratch_bytes']}
                     medians['html_ratio'] = medians['html_seconds']/medians['baseline_html_seconds']
                     results['medians'][case] = medians
                     args.output.write_text(json.dumps(results,indent=2))
