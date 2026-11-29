@@ -78,7 +78,7 @@ def main():
         shutil.copyfile(sys.argv[1],exe)
         subprocess.run(['powershell','-NoProfile','-Command',
                         "New-NetFirewallRule -DisplayName DataDuckOffline -Program $env:TEST_EXE -Direction Outbound -Action Block -Profile Any | Out-Null"],
-                       env={**os.environ,'TEST_EXE':str(exe)}, check=True)
+                       env={**os.environ,'TEST_EXE':str(exe.resolve())}, check=True)
         src = root/'sales.csv'
         src.write_text('Make,Price\nA,1\nB,2\n')
         open_from_shell(exe)
