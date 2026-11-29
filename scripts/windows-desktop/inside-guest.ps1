@@ -16,7 +16,10 @@ try {
     }
     if (!(Test-Path $runtime)) { throw 'Evergreen runtime unavailable' }
     Log "Evergreen version $((Get-Item $runtime)[0].VersionInfo.FileVersion)"
-    Log 'Benchmark running'
+    Log 'Installing Microsoft VC++ runtime used by Python UI Automation'
+    $redist = Start-Process .\install-vc-runtime.exe -ArgumentList '/install /quiet /norestart' -Wait -PassThru
+    if ($redist.ExitCode -notin @(0,1638,3010)) { throw "Instrumentation runtime install exited $($redist.ExitCode)" }
+    Log 'Benchmark running' 
     cmd.exe /d /c "C:\Python\python.exe -u scripts\windows-desktop\launcher.py --exe dataduck.exe --benchmark --baseline baseline.exe --output C:\bench\benchmark.json > C:\bench\driver.log 2>&1"
     if ($LASTEXITCODE) { throw "Python benchmark exited $LASTEXITCODE" }
     $code = 0

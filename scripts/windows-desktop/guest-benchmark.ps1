@@ -50,6 +50,7 @@ try {
     if ($LASTEXITCODE -ge 8) { throw 'Could not stage Python runtime' }
     Run 'python' @('-m','pip','install','--only-binary=:all:','--target','W:\Python\Lib\site-packages','pywinauto==0.6.9','psutil==7.1.3')
     Run 'W:\Python\python.exe' @('-c','import pywinauto, psutil; print(psutil.__version__)')
+    Download 'https://aka.ms/vs/17/release/vc_redist.x64.exe' "$payload\install-vc-runtime.exe"
     Download 'https://go.microsoft.com/fwlink/?linkid=2124701' "$payload\install-webview.exe"
     foreach ($installer in Get-ChildItem "$payload\install-*.exe") {
         if ((Get-AuthenticodeSignature $installer.FullName).Status -ne 'Valid') { throw "Invalid installer signature for $installer" }
