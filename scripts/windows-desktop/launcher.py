@@ -316,6 +316,7 @@ def main():
                     inputs = Path(run)
                     rows = (workloads.generate_xlsx(inputs,case,workloads.FULL_BYTES,False,sparse_columns=8192)
                             if case in ('xlsx','sparse') else workloads.generate_csv(inputs,case,workloads.FULL_BYTES,False))
+                    print(f"Generated {case} workload with {rows:,} rows", flush=True)
                     physical, expanded = workloads.input_sizes(inputs)
                     records = []
                     for repeat in range(3):
@@ -333,6 +334,8 @@ def main():
                                 html.unlink()
                         results['runs'].append(row)
                         records.append(row)
+                        print(json.dumps(row),flush=True)
+                        args.output.write_text(json.dumps(results,indent=2))
                     medians = {k:statistics.median(r[k] for r in records)
                                for k in ['startup_seconds','html_seconds','powerbi_seconds','baseline_html_seconds',
                                          'peak_aggregate_commit','sampled_peak_simultaneous_private_working_set','peak_scratch_bytes']}
