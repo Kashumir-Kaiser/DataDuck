@@ -43,12 +43,17 @@ try {
     Download 'https://github.com/Kashumir-Kaiser/DataDuck/releases/download/v0.2.0/dataduck.exe' "$payload\baseline.exe"
     if ((Get-FileHash "$payload\baseline.exe").Hash -ne '3c281de552aad0fb8fe1204953e1579a3520018eb28d933b14fb705ee541ce6c') { throw 'Unexpected v0.2.0 baseline' }
     Copy-Item scripts "$payload\scripts" -Recurse
-    Download 'https://www.python.org/ftp/python/3.12.10/python-3.12.10-amd64.exe' "$payload\install-python.exe"
+    # The runner has a complete Python 3.12 installation. Stage its standard
+    # library, native runtime and pinned measurement dependencies for offline use.
+    $pythonRoot = (& python -c 'import sys; print(sys.base_prefix)').Trim()
+    & robocopy.exe $pythonRoot W:\Python /E /XJ /R:1 /W:1 /XD site-packages __pycache__ Doc tcl Tools /NFL /NDL /NJH /NJS
+    if ($LASTEXITCODE -ge 8) { throw 'Could not stage Python runtime' }
+    Run 'python' @('-m','pip','install','--only-binary=:all:','--target','W:\Python\Lib\site-packages','pywinauto==0.6.9','psutil==7.1.3')
+    Run 'W:\Python\python.exe' @('-c','import pywinauto, psutil; print(psutil.__version__)')
     Download 'https://go.microsoft.com/fwlink/?linkid=2124701' "$payload\install-webview.exe"
     foreach ($installer in Get-ChildItem "$payload\install-*.exe") {
         if ((Get-AuthenticodeSignature $installer.FullName).Status -ne 'Valid') { throw "Invalid installer signature for $installer" }
     }
-    Run 'python' @('-m','pip','download','--only-binary=:all:','--python-version','3.12','--platform','win_amd64','--implementation','cp','--abi','cp312','--dest',"$payload\wheels",'pywinauto==0.6.9','psutil==7.1.3')
     $password = [guid]::NewGuid().ToString('N') + 'dD!'
     $cred = [PSCredential]::new('DataDuckVM\Bench',(ConvertTo-SecureString $password -AsPlainText -Force))
     $answer = (Get-Content -Raw scripts/windows-desktop/benchmark-unattend.xml).Replace('GUEST_PASSWORD',$password)
@@ -76,14 +81,17 @@ try {
         if ($s) {
             try {
                 $status = Invoke-Command -Session $s { [pscustomobject]@{
-                    log = (Get-Content C:\bench\bench.log -Tail 2 -ErrorAction SilentlyContinue) -join ' '
+                    log = @('status.log','driver.log') | ForEach-Object { Get-Content "C:\bench\$_" -Tail 1 -ErrorAction SilentlyContinue } | Out-String
                     done = Test-Path C:\bench\exit.txt
-                    started = Test-Path C:\bench\bench.log
+                    started = Test-Path C:\bench\status.log
                 }}
                 if ($status.started) { $started = $true }
                 if ($status.log -and $last -ne $status.log) { $last=$status.log; Write-Host $last }
                 if ($status.done) {
-                    Copy-Item -FromSession $s -Path C:\bench\*.json,C:\bench\bench.log,C:\bench\exit.txt -Destination $out
+                    $files = Invoke-Command -Session $s { (Get-ChildItem C:\bench -File -Include *.txt,*.log,*.json -Recurse -Depth 0).FullName }
+                    foreach ($f in $files) { Copy-Item -FromSession $s -LiteralPath $f -Destination $out }
+                    Get-Content "$out\status.log" -Tail 20
+                    if (Test-Path "$out\driver.log") { Get-Content "$out\driver.log" -Tail 25 }
                     if ((Get-Content "$out\exit.txt") -ne '0' -or !(Test-Path "$out\benchmark.json")) { throw 'Guest benchmark failed' }
                     return
                 }
@@ -100,7 +108,7 @@ try {
         $v = Get-DiskImage -ImagePath $disk | Get-Disk | Get-Partition | Get-Volume | Where-Object FileSystem -eq NTFS | Select-Object -First 1
         if ($v.DriveLetter) {
             $os = "$($v.DriveLetter):"
-            foreach ($p in @('bench\bench.log','bench\benchmark.json','Windows\Panther\setuperr.log','Windows\Panther\UnattendGC\setuperr.log')) {
+            foreach ($p in @('bench\status.log','bench\driver.log','bench\exit.txt','bench\benchmark.json','Windows\Panther\setuperr.log','Windows\Panther\UnattendGC\setuperr.log')) {
                 if (Test-Path "$os\$p") { Copy-Item "$os\$p" "$out\$($p.Replace('\','-'))" }
             }
         }

@@ -9,7 +9,7 @@
       <OOBE><HideEULAPage>true</HideEULAPage><HideOnlineAccountScreens>true</HideOnlineAccountScreens><HideWirelessSetupInOOBE>true</HideWirelessSetupInOOBE><ProtectYourPC>3</ProtectYourPC></OOBE>
       <UserAccounts><LocalAccounts><LocalAccount wcm:action="add"><Name>Bench</Name><Group>Administrators</Group><Password><Value>GUEST_PASSWORD</Value><PlainText>true</PlainText></Password></LocalAccount></LocalAccounts></UserAccounts>
       <AutoLogon><Enabled>true</Enabled><Username>Bench</Username><LogonCount>1</LogonCount><Password><Value>GUEST_PASSWORD</Value><PlainText>true</PlainText></Password></AutoLogon>
-      <FirstLogonCommands><SynchronousCommand wcm:action="add"><Order>1</Order><CommandLine>powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\bench\scripts\windows-desktop\inside-guest.ps1</CommandLine><Description>Measure DataDuck</Description></SynchronousCommand></FirstLogonCommands>
+      <FirstLogonCommands><SynchronousCommand wcm:action="add"><Order>1</Order><CommandLine>cmd.exe /c start "" /min powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\bench\scripts\windows-desktop\inside-guest.ps1</CommandLine><Description>Measure DataDuck</Description></SynchronousCommand></FirstLogonCommands>
     </component>
   </settings>
 </unattend>
