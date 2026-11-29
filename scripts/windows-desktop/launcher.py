@@ -137,11 +137,9 @@ class Launcher:
 
     def enter(self,label,value):
         edit = self.edit(label)
-        edit.set_focus()
-        edit.type_keys('^a{BACKSPACE}',set_foreground=True)
-        if value:
-            edit.type_keys(value,with_spaces=True,set_foreground=True)
-        edit.type_keys('{TAB}')
+        edit.set_edit_text(value)
+        observed = edit.get_value()
+        assert observed == value, f'UIA edit expected {value!r}, observed {observed!r}'
 
     def text(self, text):
         return self.window.child_window(control_type='Text', title_re='.*'+re.escape(text)+'.*')
@@ -167,6 +165,8 @@ class Launcher:
             try:
                 self.process.wait(timeout=8)
             except subprocess.TimeoutExpired:
+                for window in Desktop(backend='win32').windows(process=self.process.pid,visible_only=True):
+                    print('Window during shutdown',window.window_text(),[c.window_text() for c in window.descendants() if c.class_name()=='Static'],flush=True)
                 self.process.kill()
                 self.process.wait()
         self.log.close()
@@ -204,7 +204,7 @@ def verify_picker(app, work):
     app.pick([good])
     app.pick([other_csv])
     app.text('2 files selected').wait('visible')
-    assert app.edit('Dashboard name').get_value() == 'custom.HTML'
+    assert app.edit('Dashboard name').get_value() == 'custom.HTML', app.edit('Dashboard name').get_value()
     peer = other/'second.tsv'
     peer.write_text('Make\tPrice\nB\t3\n')
     app.pick([other_csv,peer])
@@ -214,6 +214,7 @@ def verify_picker(app, work):
     app.button('Add files').wait('visible enabled')
     app.text('3 files selected').wait('visible')
     (folder/'custom.HTML').touch()
+    app.enter('Dashboard name','another.HTML')
     app.enter('Dashboard name','custom.HTML')
     app.text('already exists').wait('visible')
     app.click('Clear')
