@@ -28,6 +28,26 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import benchmark as workloads
 
 
+class MemoryCounters(ctypes.Structure):
+    # PROCESS_MEMORY_COUNTERS_EX2 (Windows 10 build 19041 and later).
+    _fields_ = [('cb', wintypes.DWORD), ('page_faults', wintypes.DWORD)] + [
+        (key, ctypes.c_size_t) for key in ('peak_ws', 'working_set', 'peak_paged',
+            'paged', 'peak_nonpaged', 'nonpaged', 'pagefile', 'peak_pagefile',
+            'private_commit', 'private_ws')] + [('shared_commit', ctypes.c_uint64)]
+
+
+def wait_published(path, app, timeout):
+    # Poll just the output entry. Repeated accessibility-tree traversals while
+    # profiling make WebView2 do unrelated work on the measured VM.
+    deadline = time.monotonic() + timeout
+    while not path.exists():
+        if app.process.poll() is not None:
+            raise RuntimeError(f'Launcher exited before publishing {path.name}')
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f'Publication deadline expired for {path.name}')
+        time.sleep(.1)
+
+
 class Job:
     """Read the kernel's aggregate limit/peak and sample private working sets."""
     def __init__(self, pid):
@@ -40,6 +60,10 @@ class Job:
         self.handle = self.kernel.OpenJobObjectW(4, False, rf'Local\DataDuck.GUI.{pid}')
         if not self.handle:
             raise ctypes.WinError(ctypes.get_last_error())
+        self.kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        self.kernel.OpenProcess.restype = wintypes.HANDLE
+        self.memory = ctypes.WinDLL('psapi', use_last_error=True).GetProcessMemoryInfo
+        self.memory.argtypes = [wintypes.HANDLE, ctypes.POINTER(MemoryCounters), wintypes.DWORD]
         self.running = threading.Event()
         self.peak_private_ws = 0
         self.kinds = set()
@@ -56,6 +80,7 @@ class Job:
         return buffer.raw
 
     def sample(self):
+        seen = set()
         try:
             while not self.running.is_set():
                 buffer = self.query(3, 65536)  # JOBOBJECT_BASIC_PROCESS_ID_LIST, x64
@@ -64,15 +89,30 @@ class Job:
                 for i in range(count):
                     pid = int.from_bytes(buffer[8+8*i:16+8*i], 'little')
                     try:
-                        process = psutil.Process(pid)
-                        private += process.memory_full_info().uss
-                        if process.name().lower() == 'msedgewebview2.exe':
-                            flags = [v[7:] for v in process.cmdline() if v.startswith('--type=')]
-                            self.kinds.add(flags[0] if flags else 'browser')
+                        handle = self.kernel.OpenProcess(0x0410, False, pid)
+                        if not handle:
+                            if not psutil.pid_exists(pid):
+                                continue
+                            raise ctypes.WinError(ctypes.get_last_error())
+                        try:
+                            counters = MemoryCounters()
+                            counters.cb = ctypes.sizeof(counters)
+                            if not self.memory(handle, ctypes.byref(counters), counters.cb):
+                                if not psutil.pid_exists(pid):
+                                    continue
+                                raise ctypes.WinError(ctypes.get_last_error())
+                            private += counters.private_ws
+                        finally:
+                            self.kernel.CloseHandle(handle)
+                        if pid not in seen:
+                            process = psutil.Process(pid)
+                            if process.name().lower() == 'msedgewebview2.exe':
+                                flags = [v[7:] for v in process.cmdline() if v.startswith('--type=')]
+                                self.kinds.add(flags[0] if flags else 'browser')
+                            seen.add(pid)
                     except psutil.NoSuchProcess:
                         continue
                 self.peak_private_ws = max(self.peak_private_ws, private)
-                self.peak_scratch = max(self.peak_scratch, workloads.directory_bytes(self.scratch))
                 self.running.wait(.25)
         except Exception as error:
             self.problem = error
@@ -91,7 +131,7 @@ class Job:
             assert {'browser','renderer','gpu-process','utility'} <= self.kinds, self.kinds
             return dict(peak_aggregate_commit=peak, job_limit_bytes=limit, requested_limit_bytes=requested,
                         sampled_peak_simultaneous_private_working_set=self.peak_private_ws,
-                        webview2_process_kinds=sorted(self.kinds),sampled_peak_scratch_bytes=self.peak_scratch)
+                        webview2_process_kinds=sorted(self.kinds),)
         finally:
             self.kernel.CloseHandle(self.handle)
 
@@ -235,14 +275,18 @@ def gui_run(exe, inputs, expected, case, move_input=False, desktop_fixture=None)
         if move_input:
             verify_picker(app,inputs.parent)
         files = [desktop_fixture] if desktop_fixture else sorted(inputs.iterdir())
-        app.pick(files)
+        # Explorer truncates very long *typed* paths in its filename edit.
+        # These are genuine multi-selections, accumulated through Add files.
+        for start_at in range(0, len(files), 3):
+            app.pick(files[start_at:start_at+3])
         app.enter('Dashboard name','Prices')
+        html = inputs/'Prices.html'
         start = time.perf_counter()
         app.click('Create dashboard')
-        app.button('Open dashboard').wait('visible enabled',timeout=3*60*60 if case else 45)
+        wait_published(html, app, 3*60*60 if case else 45)
         html_time = time.perf_counter()-start
+        app.button('Open dashboard').wait('visible enabled',timeout=45)
         app.text(f'{expected:,} accepted rows').wait('visible')
-        html = inputs/'Prices.html'
         assert html.is_file()
         if case:
             assert not workloads.verify_report(html,case,expected), 'HTML counts failed'
@@ -257,8 +301,9 @@ def gui_run(exe, inputs, expected, case, move_input=False, desktop_fixture=None)
         app.enter('Power BI project folder', project_name)
         start = time.perf_counter()
         app.click('Create Power BI project')
-        app.button('Open project').wait('visible enabled',timeout=3*60*60 if case else 45)
+        wait_published(inputs/project_name/(project_name+'.pbip'), app, 3*60*60 if case else 45)
         project_time = time.perf_counter()-start
+        app.button('Open project').wait('visible enabled',timeout=45)
         assert (inputs/project_name/(project_name+'.pbip')).is_file()
         app.click('New report')
         app.button('Choose files').wait('visible enabled')
@@ -268,6 +313,8 @@ def gui_run(exe, inputs, expected, case, move_input=False, desktop_fixture=None)
         peak = re.search(rb'Peak session scratch: (\d+) bytes',app.log.read())
         if peak:
             metrics['peak_scratch_bytes'] = int(peak[1])
+        if not metrics['sampled_peak_simultaneous_private_working_set']:
+            raise ValueError('Missing Windows private working-set counter')
         if case and not peak:
             raise ValueError('Missing engine scratch high-water mark')
         return dict(startup_seconds=app.startup,html_seconds=html_time,powerbi_seconds=project_time,**metrics)
