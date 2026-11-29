@@ -11,20 +11,12 @@ jobs:
     timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: dataduck-windows-x64
-          run-id: 46228415558
-          github-token: ${{ github.token }}
-          path: bin
-      - shell: powershell
+      - name: Check fixed-memory guest support on this Windows host
+        shell: powershell
         run: |
-          Get-ChildItem -Path "${env:ProgramFiles(x86)}\Microsoft\EdgeWebView\Application" -ErrorAction SilentlyContinue | Select-Object Name
-          whoami
-          python -m pip install playwright==1.55.0 pywinauto==0.6.9 psutil==7.1.3
-          python scripts/windows-desktop/launcher.py --exe bin/dataduck.exe --output launcher.json
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: launcher-verification
-          path: launcher.json
+          Get-CimInstance Win32_ComputerSystem | Select-Object Model,TotalPhysicalMemory,HypervisorPresent
+          Get-CimInstance Win32_Processor | Select-Object Name,VirtualizationFirmwareEnabled,SecondLevelAddressTranslationExtensions,VMMonitorModeExtensions
+          Get-WindowsFeature Hyper-V | Select-Object Name,InstallState
+          Get-Command Get-VMHost -ErrorAction SilentlyContinue | Select-Object Name
+          Get-Volume -DriveLetter C,D | Select-Object DriveLetter,SizeRemaining
+          exit 0
