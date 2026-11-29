@@ -11,31 +11,19 @@ jobs:
     timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
-      - name: Test whether this runner can start a fixed-memory Windows guest
-        shell: powershell
+      - uses: actions/download-artifact@v4
+        with:
+          name: dataduck-windows-x64
+          run-id: 46268762916
+          github-token: ${{ github.token }}
+          path: bin
+      - shell: powershell
         run: |
-          $ErrorActionPreference = 'Stop'
-          $name = "DataDuck-benchmark-$env:GITHUB_RUN_ID"
-          $vm = New-VM -Name $name -Generation 2 -NoVHD -MemoryStartupBytes 4GB -Path "$env:RUNNER_TEMP"
-          try {
-            Set-VMMemory -VM $vm -DynamicMemoryEnabled $false
-            Start-VM -VM $vm
-            Get-VM -Name $name | Select-Object Name,State,MemoryAssigned | ConvertTo-Json -Compress
-          } finally {
-            if ((Get-VM -Name $name).State -ne 'Off') { Stop-VM -VM $vm -TurnOff -Force }
-            Remove-VM -VM $vm -Force
+          python -m pip install pywinauto==0.6.9 psutil==7.1.3
+          $runtimes = Get-ChildItem "${env:ProgramFiles(x86)}\Microsoft\EdgeWebView\Application\*\msedgewebview2.exe"
+          if (-not $runtimes) { throw 'Evergreen runtime missing' }
+          foreach ($runtime in $runtimes) {
+            New-NetFirewallRule -Name "DataDuck-WebView-$($runtime.Directory.Name)" -DisplayName "DataDuck offline acceptance" -Program $runtime.FullName -Direction Outbound -Action Block -Profile Any | Out-Null
           }
-  linux-guest-support:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Check KVM and guest disk capacity
-        run: |
-          ls -l /dev/kvm
-          df -h / /mnt
-          python - <<'PYTHON'
-          import os, fcntl
-          with open('/dev/kvm','r+b',buffering=0) as kvm:
-              vmfd=fcntl.ioctl(kvm,0xae01,0)
-              os.close(vmfd)
-              print("KVM guest creation succeeded")
-          PYTHON
+          Get-NetFirewallProfile | Select-Object Name,Enabled | ConvertTo-Json -Compress
+          python scripts/windows-desktop/launcher-extra.py bin/dataduck.exe

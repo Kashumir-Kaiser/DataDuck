@@ -7,6 +7,7 @@ the executable. Windows UI Automation drives the visible launcher controls.
 import argparse
 import ctypes
 import json
+import mmap
 import os
 from pathlib import Path
 import platform
@@ -85,9 +86,10 @@ class Job:
             data = self.query(9, 144)  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION, x64
             limit = int.from_bytes(data[120:128], 'little')
             peak = int.from_bytes(data[136:144], 'little')
-            assert limit == 1_000_000_000 and 0 < peak <= limit, (limit, peak)
+            requested = 1_000_000_000
+            assert limit == requested - requested % mmap.PAGESIZE and 0 < peak <= limit, (limit, peak)
             assert {'browser','renderer','gpu-process','utility'} <= self.kinds, self.kinds
-            return dict(peak_aggregate_commit=peak, job_limit_bytes=limit,
+            return dict(peak_aggregate_commit=peak, job_limit_bytes=limit, requested_limit_bytes=requested,
                         sampled_peak_simultaneous_private_working_set=self.peak_private_ws,
                         webview2_process_kinds=sorted(self.kinds),sampled_peak_scratch_bytes=self.peak_scratch)
         finally:
@@ -157,7 +159,7 @@ class Launcher:
         dialog.wait_not('visible',timeout=20)
         self.button('Add files').wait('visible enabled',timeout=10)
 
-    def close(self):
+    def close(self, strict=False):
         if self.process.poll() is None:
             main = Desktop(backend='win32').window(process=self.process.pid,title='DataDuck',class_name='Tauri Window')
             if main.exists(timeout=1):
@@ -169,7 +171,11 @@ class Launcher:
                     print('Window during shutdown',window.window_text(),[c.window_text() for c in window.descendants() if c.class_name()=='Static'],flush=True)
                 self.process.kill()
                 self.process.wait()
+                if strict:
+                    raise AssertionError('The launcher did not close normally')
         self.log.close()
+        if strict:
+            assert self.process.returncode == 0, self.process.returncode
 
 
 def type_selection(dialog, files):
@@ -272,7 +278,7 @@ def gui_run(exe, inputs, expected, case, move_input=False, desktop_fixture=None)
         if job and job.handle:
             job.running.set()
             job.worker.join()
-        app.close()
+        app.close(strict=sys.exc_info()[0] is None)
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
