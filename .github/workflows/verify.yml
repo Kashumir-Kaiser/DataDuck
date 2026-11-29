@@ -28,7 +28,7 @@ jobs:
         if: runner.os == 'Windows'
         timeout-minutes: 6
         run: |
-          python -m pip install playwright==1.55.0 pywinauto==0.6.9 psutil==7.1.3
+          python -m pip install pywinauto==0.6.9 psutil==7.1.3
           python scripts/windows-desktop/launcher.py --exe target/release/dataduck.exe --output launcher-smoke.json
       - name: Smoke-test the release executable
         run: python scripts/benchmark.py --exe target/release/dataduck${{ runner.os == 'Windows' && '.exe' || '' }} --small --output smoke.json
@@ -63,11 +63,19 @@ jobs:
             smoke.json
             powerbi-smoke.json
             launcher-smoke.json
+      - name: Calculate the executable checksum
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash target/release/dataduck.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -Path target/release/dataduck.exe.sha256 -Value "$hash  dataduck.exe" -Encoding ascii
       - uses: actions/upload-artifact@v4
         if: runner.os == 'Windows'
         with:
           name: dataduck-windows-x64
-          path: target/release/dataduck.exe
+          path: |
+            target/release/dataduck.exe
+            target/release/dataduck.exe.sha256
   release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest

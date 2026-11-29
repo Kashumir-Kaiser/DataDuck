@@ -114,6 +114,10 @@ mod tests {
                 label: String::new(),
             })
             .collect();
+        let folder = tempfile::tempdir()?;
+        let fresh = available(folder.path(), "hello.html")?;
+        std::fs::write(&fresh, "existing dashboard")?;
+        assert!(available(folder.path(), "hello.html").is_err());
         let expected = ("Jan + 2 more.html".to_owned(), PathBuf::from("a"));
         assert_eq!(defaults(&inputs)?, expected);
         inputs.reverse();

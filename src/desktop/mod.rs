@@ -30,7 +30,6 @@ enum Mode {
 struct Published {
     name: String,
     rows: u64,
-    peak_scratch_bytes: u64,
     skipped: usize,
     unavailable: Option<String>,
     project_name: String,
@@ -137,13 +136,18 @@ async fn choose(app: AppHandle, window: WebviewWindow, folder: bool) -> Reply<Se
     session.selection().map_err(error)
 }
 #[tauri::command]
-fn reset(launcher: State<Launcher>) -> Reply<Selection> {
-    let mut s = launcher.session.lock().unwrap();
-    if !matches!(s.mode, Mode::Selection | Mode::Ready(_) | Mode::Complete) {
-        return Err("Finish the current operation first.".into());
-    }
-    *s = Session::default();
-    s.selection().map_err(error)
+async fn reset(app: AppHandle) -> Reply<Selection> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let launcher = app.state::<Launcher>();
+        let mut s = launcher.session.lock().unwrap();
+        if !matches!(s.mode, Mode::Selection | Mode::Ready(_) | Mode::Complete) {
+            return Err("Finish the current operation first.".into());
+        }
+        *s = Session::default();
+        s.selection().map_err(error)
+    })
+    .await
+    .map_err(error)?
 }
 #[tauri::command]
 async fn validate(launcher: State<'_, Launcher>, name: String) -> Reply<()> {
@@ -200,7 +204,6 @@ async fn create(app: AppHandle, name: String) -> Reply<Published> {
     let result = Published {
         name: crate::basename(&report.html),
         rows: report.sources.rows,
-        peak_scratch_bytes: report.scratch.peak(),
         skipped: report.sources.skipped,
         unavailable: report.incompatibility.as_deref().map(error),
         project_name: format!("{}BI", report.html.file_stem().unwrap().to_string_lossy()),
@@ -233,34 +236,37 @@ async fn project(app: AppHandle, name: String) -> Reply<Published> {
         (report, dest)
     };
     let worker_app = app.clone();
-    let retained = Arc::clone(&report);
-    let outcome = tauri::async_runtime::spawn_blocking(move || {
-        powerbi::export_session(&retained, &dest, &|p| progress(&worker_app, p))
+    tauri::async_runtime::spawn_blocking(move || {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            powerbi::export_session(&report, &dest, &|p| progress(&worker_app, p))
+        }))
+        .map_err(|_| anyhow::anyhow!("Power BI export was interrupted."))
+        .and_then(|result| result);
+        let launcher = worker_app.state::<Launcher>();
+        let mut s = launcher.session.lock().unwrap();
+        s.phase = None;
+        if s.closing {
+            drop(s);
+            drop(report);
+            worker_app.exit(0);
+            return Err("Closing DataDuck.".into());
+        }
+        match outcome {
+            Ok(path) => {
+                s.mode = Mode::Complete;
+                let result = s.result.as_mut().unwrap();
+                result.project = Some(path);
+                result.project_name = name;
+                Ok(result.clone())
+            }
+            Err(e) => {
+                s.mode = Mode::Ready(report);
+                Err(error(e))
+            }
+        }
     })
     .await
-    .map_err(error)
-    .and_then(|r| r.map_err(error));
-    let mut s = launcher.session.lock().unwrap();
-    s.phase = None;
-    if s.closing {
-        drop(report);
-        drop(s);
-        app.exit(0);
-        return Err("Closing DataDuck.".into());
-    }
-    match outcome {
-        Ok(path) => {
-            s.mode = Mode::Complete;
-            let result = s.result.as_mut().unwrap();
-            result.project = Some(path);
-            result.project_name = name;
-            Ok(result.clone())
-        }
-        Err(e) => {
-            s.mode = Mode::Ready(report);
-            Err(e)
-        }
-    }
+    .map_err(error)?
 }
 #[tauri::command]
 async fn open(app: AppHandle, target: String) -> Reply<()> {

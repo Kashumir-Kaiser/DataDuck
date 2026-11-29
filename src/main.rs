@@ -3,6 +3,7 @@ mod delimited;
 #[cfg(windows)]
 mod desktop;
 mod discovery;
+#[cfg(any(windows, test))]
 mod gui_scratch;
 mod layout;
 mod manifest;
@@ -510,7 +511,10 @@ fn config(common: &Common) -> Result<Config> {
     }
 }
 fn scratch(common: &Common, c: &Config) -> Result<Scratch> {
-    let limit = common.temp_limit_gib.or(c.temp_limit_gib).unwrap_or(24);
+    let limit = common
+        .temp_limit_gib
+        .or(c.temp_limit_gib)
+        .unwrap_or(resource::DEFAULT_SCRATCH_GIB);
     ensure!(limit > 0, "--temp-limit-gib must be positive");
     Scratch::new(
         common.temp_dir.as_deref().or(c.temp_dir.as_deref()),

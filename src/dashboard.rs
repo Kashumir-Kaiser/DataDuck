@@ -33,7 +33,10 @@ struct BuildResult {
 }
 
 pub(super) fn build(o: Build, guard: &resource::MemoryGuard) -> Result<bool> {
-    Ok(render(o, None, Some(guard), &|_| {})?.partial)
+    let cfg = config(&o.common)?;
+    let scratch = scratch(&o.common, &cfg)?;
+    let files = discover(&o.inputs, o.recursive, scratch.path())?;
+    Ok(render(o, files, cfg, scratch, Some(guard), &|_| {})?.partial)
 }
 
 #[cfg(any(windows, test))]
@@ -41,6 +44,19 @@ pub(crate) fn create(
     files: Vec<Input>,
     output: PathBuf,
     session_root: &Path,
+    progress: &dyn Fn(Phase),
+) -> Result<ReportSession> {
+    let lock = gui_scratch::coordinate(session_root)?;
+    let scratch = Scratch::new(Some(session_root), resource::DEFAULT_SCRATCH_GIB << 30)?;
+    drop(lock);
+    create_with_scratch(files, output, scratch, progress)
+}
+
+#[cfg(any(windows, test))]
+fn create_with_scratch(
+    files: Vec<Input>,
+    output: PathBuf,
+    scratch: Scratch,
     progress: &dyn Fn(Phase),
 ) -> Result<ReportSession> {
     let options = Build {
@@ -54,35 +70,24 @@ pub(crate) fn create(
         max_html_mib: None,
         common: Common {
             config: None,
-            temp_dir: Some(session_root.into()),
+            temp_dir: Some(parent(scratch.path()).into()),
             temp_limit_gib: None,
         },
     };
-    render(options, Some(files), None, progress)?
+    render(options, files, Config::default(), scratch, None, progress)?
         .session
         .context("missing retained dashboard")
 }
 fn render(
     o: Build,
-    selection: Option<Vec<Input>>,
+    files: Vec<Input>,
+    cfg: Config,
+    s: Scratch,
     mem: Option<&resource::MemoryGuard>,
     progress: &dyn Fn(Phase),
 ) -> Result<BuildResult> {
-    let retain = selection.is_some();
+    let retain = mem.is_none();
     let start = std::time::Instant::now();
-    let cfg = config(&o.common)?;
-    let creation_lock = if retain {
-        Some(gui_scratch::coordinate(
-            o.common
-                .temp_dir
-                .as_deref()
-                .context("missing GUI scratch root")?,
-        )?)
-    } else {
-        None
-    };
-    let s = scratch(&o.common, &cfg)?;
-    drop(creation_lock);
     let limit_mib = o.max_html_mib.or(cfg.max_html_mib).unwrap_or(32);
     ensure!(limit_mib > 0, "--max-html-mib must be positive");
     let limit = usize::try_from(
@@ -90,11 +95,15 @@ fn render(
             .checked_mul(1 << 20)
             .context("HTML limit too large")?,
     )?;
-    let files = match selection {
-        Some(files) => files,
-        None => discover(&o.inputs, o.recursive, s.path())?,
-    };
     let paths = OutputPaths::validate(&o, &files)?;
+    if let Some(root) = o.common.temp_dir.as_ref().filter(|_| retain) {
+        ensure!(
+            !paths.html.starts_with(root.canonicalize()?),
+            "Choose a save folder outside DataDuck’s temporary session directory."
+        );
+    }
+    let mut html = NamedTempFile::new_in(parent(&paths.html))
+        .with_context(|| format!("Cannot write to {}", parent(&paths.html).display()))?;
     let mut issues = paths
         .issues
         .as_ref()
@@ -124,7 +133,10 @@ fn render(
         eprintln!(
             "Scratch {} ({} GiB limit); {} input files",
             s.path().display(),
-            o.common.temp_limit_gib.or(cfg.temp_limit_gib).unwrap_or(24),
+            o.common
+                .temp_limit_gib
+                .or(cfg.temp_limit_gib)
+                .unwrap_or(resource::DEFAULT_SCRATCH_GIB),
             files.len()
         );
     }
@@ -210,7 +222,6 @@ fn render(
     }
     let partial = data.sources.partial;
     progress(Phase::WritingHtml);
-    let mut html = NamedTempFile::new_in(parent(&paths.html))?;
     {
         let mut out = BufWriter::new(VolumeWriter {
             inner: html.as_file_mut(),
@@ -244,6 +255,10 @@ fn render(
         paths.html.display(),
         if partial { " (partial report)" } else { "" }
     );
+    if retain {
+        // A caller with redirected stderr can collect the quota high-water mark.
+        let _ = writeln!(io::stderr(), "Peak session scratch: {} bytes", s.peak());
+    }
     Ok(BuildResult {
         partial,
         session: retain.then(|| ReportSession {
@@ -346,6 +361,73 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn tiny_scratch_quota_aborts_before_publication() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let input = t.path().join("source.csv");
+        fs::write(&input, "a,b\ncar,200\n")?;
+        let out = t.path().join("cars.html");
+        let root = t.path().join("sessions");
+        let scratch = Scratch::new(Some(&root), 8)?;
+        let run = scratch.path().to_owned();
+        let error =
+            create_with_scratch(input_files(&[input], &root)?, out.clone(), scratch, &|_| {})
+                .err()
+                .unwrap();
+        assert!(format!("{error:#}").contains("scratch limit exceeded"));
+        assert!(!run.exists() && !out.exists());
+        Ok(())
+    }
+
+    // CANCELLED is process-wide, just as in a single running launcher. Run these
+    // checks in a child so concurrent Rust tests cannot observe its cancellation.
+    #[test]
+    fn cancellation_in_both_stages() -> Result<()> {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "dashboard::tests::cancelled_jobs_leave_session_consistent",
+                "--ignored",
+                "--nocapture",
+            ])
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    }
+    #[test]
+    #[ignore = "run in its own process by cancellation_in_both_stages"]
+    fn cancelled_jobs_leave_session_consistent() -> Result<()> {
+        use std::sync::atomic::Ordering;
+        let t = tempfile::tempdir()?;
+        let src = t.path().join("source.csv");
+        fs::write(&src, "Year,Price\n2020,321\n2021,543\n")?;
+        let root = t.path().join("sessions");
+        let files = input_files(&[src], &root)?;
+        let html = t.path().join("cars.html");
+        let stop = |p| {
+            if matches!(p, Phase::WritingHtml | Phase::WritingFacts(_, _)) {
+                resource::CANCELLED.store(true, Ordering::Relaxed);
+            }
+        };
+        assert!(create(files.clone(), html.clone(), &root, &stop).is_err());
+        assert!(!html.exists());
+        assert!(!root.read_dir()?.flatten().any(|e| e.path().is_dir()));
+        resource::CANCELLED.store(false, Ordering::Relaxed);
+        let report = create(files, html.clone(), &root, &|_| {})?;
+        let bytes = fs::read(&html)?;
+        let dest = t.path().join("CarsBI");
+        assert!(powerbi::export_session(&report, &dest, &stop).is_err());
+        assert!(!dest.exists());
+        assert_eq!(fs::read(html)?, bytes);
+        assert!(report.scratch.path().exists());
+        resource::CANCELLED.store(false, Ordering::Relaxed);
+        assert!(powerbi::export_session(&report, &dest, &|_| {})?.is_file());
+        Ok(())
+    }
     // Opt-in fixture runner also leaves a deferred project for external Microsoft validators.
     #[test]
     #[ignore = "requires the original automobile workbook and a fresh output directory"]

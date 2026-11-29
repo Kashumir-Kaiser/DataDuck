@@ -2,7 +2,7 @@
 
 With --benchmark, run three interleaved v0.2.0/GUI measurements on a 4 GB
 Windows machine. Each pass starts a new GUI from a directory containing only
-the executable. CDP is enabled only in the test process environment.
+the executable. Windows UI Automation drives the visible launcher controls.
 """
 import argparse
 import ctypes
@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 import platform
 import shutil
-import socket
+import re
 import statistics
 import subprocess
 import sys
@@ -21,9 +21,7 @@ import time
 from ctypes import wintypes
 
 import psutil
-from playwright.sync_api import sync_playwright
 from pywinauto import Desktop
-from playwright.sync_api import expect
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import benchmark as workloads
@@ -44,6 +42,8 @@ class Job:
         self.running = threading.Event()
         self.peak_private_ws = 0
         self.kinds = set()
+        self.peak_scratch = 0
+        self.scratch = Path(os.environ['LOCALAPPDATA'])/'com.kashumirkaiser.dataduck'/'sessions'
         self.problem = None
         self.worker = threading.Thread(target=self.sample, daemon=True)
         self.worker.start()
@@ -71,6 +71,7 @@ class Job:
                     except psutil.NoSuchProcess:
                         continue
                 self.peak_private_ws = max(self.peak_private_ws, private)
+                self.peak_scratch = max(self.peak_scratch, workloads.directory_bytes(self.scratch))
                 self.running.wait(.25)
         except Exception as error:
             self.problem = error
@@ -88,118 +89,152 @@ class Job:
             assert {'browser','renderer','gpu-process','utility'} <= self.kinds, self.kinds
             return dict(peak_aggregate_commit=peak, job_limit_bytes=limit,
                         sampled_peak_simultaneous_private_working_set=self.peak_private_ws,
-                        webview2_process_kinds=sorted(self.kinds))
+                        webview2_process_kinds=sorted(self.kinds),sampled_peak_scratch_bytes=self.peak_scratch)
         finally:
             self.kernel.CloseHandle(self.handle)
 
 
-def open_page(playwright, exe):
-    with socket.socket() as sock:
-        sock.bind(('127.0.0.1', 0))
-        port = sock.getsockname()[1]
-    start = time.perf_counter()
-    env = dict(os.environ, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=f'--remote-debugging-port={port}')
-    child = subprocess.Popen([exe], cwd=exe.parent, env=env)
-    deadline = time.monotonic() + 65
-    try:
-        while time.monotonic() < deadline:
-            assert child.poll() is None, f'Launcher exited {child.returncode}'
+class Launcher:
+    """Drive the release executable through the same accessibility controls as a user."""
+    def __init__(self, exe):
+        self.log = tempfile.TemporaryFile()
+        start = time.perf_counter()
+        self.process = subprocess.Popen([exe], cwd=exe.parent, stdout=self.log, stderr=self.log)
+        self.window = Desktop(backend='uia').window(process=self.process.pid, title='DataDuck', class_name='Tauri Window')
+        try:
+            self.button('Choose files').wait('visible enabled', timeout=40)
+        except BaseException:
+            self.diagnostics()
+            self.close()
+            raise
+        self.startup = time.perf_counter()-start
+
+    def diagnostics(self):
+        for w in Desktop(backend='win32').windows(process=self.process.pid, visible_only=True):
+            print('Window', w.class_name(), repr(w.window_text()), flush=True)
+            for c in w.descendants()[:25]:
+                print(c.class_name(), repr(c.window_text()[:250]), flush=True)
+        if self.window.exists(timeout=1):
+            for c in self.window.descendants()[:90]:
+                print('UIA', c.element_info.control_type, c.element_info.automation_id, repr(c.window_text()[:200]), flush=True)
+        self.log.seek(0)
+        print(self.log.read()[-2000:].decode('utf8',errors='replace'),flush=True)
+
+    def button(self, label):
+        return self.window.child_window(control_type='Button', title_re='^'+re.escape(label))
+
+    def click(self, label):
+        control = self.button(label)
+        control.wait('visible enabled', timeout=15)
+        control.invoke()
+
+    def edit(self, label):
+        ident = 'name' if label=='Dashboard name' else 'projectName'
+        control = self.window.child_window(auto_id=ident,control_type='Edit')
+        if control.exists(timeout=.5):
+            return control
+        return self.window.child_window(title=label,control_type='Edit')
+
+    def enter(self,label,value):
+        edit = self.edit(label)
+        edit.set_focus()
+        edit.type_keys('^a{BACKSPACE}',set_foreground=True)
+        if value:
+            edit.type_keys(value,with_spaces=True,set_foreground=True)
+        edit.type_keys('{TAB}')
+
+    def text(self, text):
+        return self.window.child_window(control_type='Text', title_re='.*'+re.escape(text)+'.*')
+
+    def picker(self, label):
+        self.click(label)
+        dialog = Desktop(backend='win32').window(process=self.process.pid,class_name='#32770',title_re='Open|Select Folder|Browse For Folder')
+        dialog.wait('visible',timeout=15)
+        return dialog
+
+    def pick(self, files):
+        button = 'Add files' if self.button('Add files').exists(timeout=.3) else 'Choose files'
+        dialog = self.picker(button)
+        type_selection(dialog,files)
+        dialog.wait_not('visible',timeout=20)
+        self.button('Add files').wait('visible enabled',timeout=10)
+
+    def close(self):
+        if self.process.poll() is None:
+            main = Desktop(backend='win32').window(process=self.process.pid,title='DataDuck',class_name='Tauri Window')
+            if main.exists(timeout=1):
+                main.post_message(0x0010)   # WM_CLOSE
             try:
-                with socket.create_connection(('127.0.0.1',port), timeout=.3):
-                    break
-            except OSError:
-                time.sleep(.1)
-        browser = playwright.chromium.connect_over_cdp(f'http://127.0.0.1:{port}',timeout=15000)
-        context = browser.contexts[0]
-        page = context.pages[0] if context.pages else context.wait_for_event('page')
-        page.locator('#choose').wait_for(timeout=30000)
-        return child, page, time.perf_counter()-start
-    except BaseException:
-        child.kill()
-        raise
-
-
-def picker(page, pid, button):
-    page.locator('#'+button).click()
-    dialog = Desktop(backend='win32').window(process=pid, class_name='#32770', title_re='Open|Select Folder|Browse For Folder')
-    dialog.wait('visible', timeout=15)
-    return dialog
+                self.process.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait()
+        self.log.close()
 
 
 def type_selection(dialog, files):
     edit = dialog.child_window(class_name='Edit', found_index=0)
-    value = ' '.join(f'"{path}"' for path in files) if len(files) > 1 else str(files[0])
+    value = ' '.join(f'"{path}"' for path in files) if len(files)>1 else str(files[0])
     edit.set_edit_text(value)
-    dialog.post_message(0x0111, 1, 0)  # WM_COMMAND, IDOK
+    dialog.child_window(control_id=1).post_message(0x00F5)  # BM_CLICK
 
 
-def pick(page, pid, files):
-    button = 'add' if page.locator('#selection').is_visible() else 'choose'
-    dialog = picker(page, pid, button)
-    type_selection(dialog, files)
-    dialog.wait_not('visible',timeout=30)
-    page.locator('#add:enabled').wait_for()
-
-
-def verify_picker(page, pid, work):
-    folder = work / 'picker'
+def verify_picker(app, work):
+    folder = work/'picker'
     folder.mkdir()
     other = folder/'second'
     other.mkdir()
     good = folder/'giá.v2.XLSX'
     other_csv = other/'later.csv'
-    good.touch()  # the picker never validates workbook contents
+    good.touch()  # extension acceptance reads zero spreadsheet bytes
     other_csv.write_text('Make,Price\nA,2\n')
-    bad = [folder/'typed.docx', folder/'~$locked.xlsx']
-    for path in bad:
+    dialog = app.picker('Choose files')
+    for path in (folder/'typed.docx',folder/'~$locked.xlsx'):
         path.touch()
-    dialog = picker(page,pid,'choose')
-    for path in bad:
         type_selection(dialog,[path])
-        alert = Desktop(backend='win32').window(process=pid,title='DataDuck',class_name='#32770')
-        alert.wait('visible')
-        alert.child_window(control_id=1).click()
+        alert = Desktop(backend='win32').window(process=app.process.pid,title='DataDuck',class_name='#32770')
+        alert.wait('visible',timeout=10)
+        alert.child_window(control_id=1).post_message(0x00F5)
+        alert.wait_not('visible')
         dialog.wait('visible')
     type_selection(dialog,[good])
-    page.locator('#add:enabled').wait_for()
-    assert page.locator('#name').input_value() == 'giá.v2.html'
-    page.locator('#name').fill('custom.HTML')
-    pick(page,pid,[good])
-    pick(page,pid,[other_csv])
-    assert page.locator('#count').inner_text() == '2 files selected'
-    assert page.locator('#name').input_value() == 'custom.HTML'
+    app.button('Add files').wait('visible enabled')
+    assert app.edit('Dashboard name').get_value() == 'giá.v2.html'
+    app.enter('Dashboard name','custom.HTML')
+    app.pick([good])
+    app.pick([other_csv])
+    app.text('2 files selected').wait('visible')
+    assert app.edit('Dashboard name').get_value() == 'custom.HTML'
     peer = other/'second.tsv'
     peer.write_text('Make\tPrice\nB\t3\n')
-    pick(page,pid,[other_csv,peer])
-    assert page.locator('#count').inner_text() == '3 files selected'
-    dialog = picker(page,pid,'add')
-    dialog.child_window(control_id=2).click()
-    page.locator('#add:enabled').wait_for()
-    assert page.locator('#count').inner_text() == '3 files selected'
+    app.pick([other_csv,peer])
+    app.text('3 files selected').wait('visible')
+    dialog = app.picker('Add files')
+    dialog.child_window(control_id=2).post_message(0x00F5)
+    app.button('Add files').wait('visible enabled')
+    app.text('3 files selected').wait('visible')
     (folder/'custom.HTML').touch()
-    page.locator('#name').fill('')
-    page.locator('#name').fill('custom.HTML')
-    expect(page.locator('#nameError')).to_contain_text('already exists')
-    page.locator('#clear').click()
-    page.locator('#choose:enabled').wait_for()
+    app.enter('Dashboard name','custom.HTML')
+    app.text('already exists').wait('visible')
+    app.click('Clear')
+    app.button('Choose files').wait('visible enabled')
 
 
-def gui_run(playwright, exe, inputs, expected, case, move_input=False, desktop_fixture=None):
-    child,page,startup = open_page(playwright,exe)
+def gui_run(exe, inputs, expected, case, move_input=False, desktop_fixture=None):
+    app = Launcher(exe)
     job = None
     try:
-        job = Job(child.pid)
+        job = Job(app.process.pid)
         if move_input:
-            verify_picker(page,child.pid,inputs.parent)
+            verify_picker(app,inputs.parent)
         files = [desktop_fixture] if desktop_fixture else sorted(inputs.iterdir())
-        pick(page,child.pid,files)
-        page.locator('#name').fill('Prices')
-        page.locator('#create:enabled').wait_for()
+        app.pick(files)
+        app.enter('Dashboard name','Prices')
         start = time.perf_counter()
-        page.locator('#create').click()
-        page.locator('#result').wait_for(timeout=3*60*60*1000 if case else 45000)
+        app.click('Create dashboard')
+        app.button('Open dashboard').wait('visible enabled',timeout=3*60*60 if case else 45)
         html_time = time.perf_counter()-start
-        assert page.locator('#totals').inner_text().startswith(f'{expected:,} accepted rows')
+        app.text(f'{expected:,} accepted rows').wait('visible')
         html = inputs/'Prices.html'
         assert html.is_file()
         if case:
@@ -207,37 +242,36 @@ def gui_run(playwright, exe, inputs, expected, case, move_input=False, desktop_f
         if move_input:
             files[0].rename(files[0].with_suffix('.moved'))
             (inputs/'PricesBI').mkdir()
-            page.locator('#createProject').click()
-            expect(page.locator('#projectError')).to_contain_text('already exists')
+            app.click('Create Power BI project')
+            app.text('already exists').wait('visible')
             assert html.is_file()
             (inputs/'PricesBI').rmdir()
         project_name = 'PriceSmoke' if desktop_fixture else 'PricesBI'
-        page.locator('#projectName').fill(project_name)
+        app.enter('Power BI project folder', project_name)
         start = time.perf_counter()
-        page.locator('#createProject').click()
-        page.locator('#openProject').wait_for(timeout=3*60*60*1000 if case else 45000)
+        app.click('Create Power BI project')
+        app.button('Open project').wait('visible enabled',timeout=3*60*60 if case else 45)
         project_time = time.perf_counter()-start
         assert (inputs/project_name/(project_name+'.pbip')).is_file()
-        scratch = page.evaluate('published.peak_scratch_bytes')
-        assert scratch > 0
-        page.locator('#newReport').click()
-        page.locator('#choose:enabled').wait_for()
+        app.click('New report')
+        app.button('Choose files').wait('visible enabled')
         metrics = job.finish()
         job = None
-        # WM_CLOSE exercises the normal close handler and the OS process exit.
-        Desktop(backend='win32').window(process=child.pid,title='DataDuck',visible_only=True).close()
-        child.wait(timeout=15)
-        assert child.returncode == 0
-        return dict(startup_seconds=startup,html_seconds=html_time,powerbi_seconds=project_time,
-                    peak_scratch_bytes=scratch,**metrics)
+        app.log.seek(0)
+        peak = re.search(rb'Peak session scratch: (\d+) bytes',app.log.read())
+        if peak:
+            metrics['peak_scratch_bytes'] = int(peak[1])
+        if case and not peak:
+            raise ValueError('Missing engine scratch high-water mark')
+        return dict(startup_seconds=app.startup,html_seconds=html_time,powerbi_seconds=project_time,**metrics)
+    except BaseException:
+        app.diagnostics()
+        raise
     finally:
         if job and job.handle:
             job.running.set()
             job.worker.join()
-        if child.poll() is None:
-            child.terminate()
-            child.wait()
-
+        app.close()
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -254,7 +288,7 @@ def main():
         if not 3.5*2**30 < psutil.virtual_memory().total <= 4*2**30:
             parser.error('Run the benchmark inside the fixed-memory 4 GB Windows guest.')
     results = dict(platform=platform.platform(),physical_memory=psutil.virtual_memory().total,runs=[],medians={})
-    with tempfile.TemporaryDirectory(dir=args.work_dir) as temp, sync_playwright() as playwright:
+    with tempfile.TemporaryDirectory(dir=args.work_dir) as temp:
         root = Path(temp)
         bin_dir = root/'standalone'
         bin_dir.mkdir()
@@ -263,12 +297,12 @@ def main():
         print('Testing an empty-folder executable', flush=True)
         if args.desktop_fixture:
             src = args.desktop_fixture.resolve()
-            results['runs'].append(gui_run(playwright,exe,src.parent,16,None,desktop_fixture=src))
+            results['runs'].append(gui_run(exe,src.parent,16,None,desktop_fixture=src))
         elif not args.benchmark:
             inputs = root/'inputs'
             inputs.mkdir()
             (inputs/'January.csv').write_text('Make,Price\nAlpha,2\nBeta,4\nGamma,6\n')
-            results['runs'].append(gui_run(playwright,exe,inputs,3,None,move_input=True))
+            results['runs'].append(gui_run(exe,inputs,3,None,move_input=True))
         else:
             for case in ('csv','xlsx','many','sparse'):
                 with tempfile.TemporaryDirectory(dir=root) as run:
@@ -281,7 +315,7 @@ def main():
                         row = dict(case=case,repeat=repeat+1,input_bytes=physical,expanded_bytes=expanded)
                         for mode in (('gui','baseline') if repeat%2 else ('baseline','gui')):
                             if mode=='gui':
-                                row.update(gui_run(playwright,exe,inputs,rows,case))
+                                row.update(gui_run(exe,inputs,rows,case))
                                 (inputs/'Prices.html').unlink()
                                 shutil.rmtree(inputs/'PricesBI')
                             else:

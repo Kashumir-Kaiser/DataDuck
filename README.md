@@ -162,6 +162,15 @@ cargo build --locked --release
 python scripts/benchmark.py --exe target/release/dataduck.exe --small
 ```
 
+The Windows x64 desktop artifact uses the MSVC target with the static WebView2 loader and static C runtime. The Windows workflow exercises the executable in a fresh folder and publishes its SHA-256 checksum alongside it.
+
+On a fixed-memory 4 GB Windows machine, install the two test dependencies and run the launcher benchmark with the published v0.2.0 executable as the baseline. The driver launches fresh processes, exercises Explorer and records three interleaved runs per workload, including the kernel job commit peak and simultaneous private working-set samples.
+
+```powershell
+python -m pip install pywinauto==0.6.9 psutil==7.1.3
+python scripts/windows-desktop/launcher.py --benchmark --exe .\dataduck.exe --baseline .\v0.2.0\dataduck.exe --output launcher-windows.json
+```
+
 The benchmark driver generates inputs, measures the release process, and validates report counts against the generated data. Remove `--small` for the full matrix. It covers one large CSV, many files, a large XLSX shared-string table, high compression, wide sparse sheets, and high and low cardinality. The Windows and Linux CI workflow builds the executable and runs the smoke matrix. A manual workflow input runs the full Windows matrix.
 
 Two Linux release runs illustrate the resource tradeoff. A 1.10 GB CSV with one million records used about 40 MiB peak resident memory and 1.15 GB scratch. A 1.098 GB XLSX with 258,672 distinct long labels used about 39 MiB peak resident memory and 3.04 GB scratch. The Windows executable was also exercised under Wine. Native Windows 11 timings and working-set measurements on a 4 GB machine remain unverified.

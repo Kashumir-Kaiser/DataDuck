@@ -9,6 +9,7 @@ use std::sync::{
 };
 use tempfile::{NamedTempFile, TempDir};
 
+pub const DEFAULT_SCRATCH_GIB: u64 = 24;
 pub const FREE_RESERVE: u64 = 2 << 30;
 pub static CANCELLED: AtomicBool = AtomicBool::new(false);
 pub fn check_cancel() -> io::Result<()> {
