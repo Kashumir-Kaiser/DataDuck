@@ -1,0 +1,42 @@
+name: Publish verified DataDuck Desktop preview
+on:
+  push:
+    branches: [package-desktop-preview]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dataduck-windows-x64
+          run-id: 46268762916
+          github-token: ${{ github.token }}
+          path: release
+      - uses: actions/download-artifact@v4
+        with:
+          name: smoke-Windows
+          run-id: 46268762916
+          github-token: ${{ github.token }}
+          path: measures
+      - name: Verify and publish tested artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd release
+          sha256sum -c dataduck.exe.sha256
+          echo '179252ede7470cfce50fc76fd80df5e2c828f972e40fbd010336427eada97f1d  dataduck.exe' | sha256sum -c -
+          cp ../measures/launcher-smoke.json windows-server-2025-smoke.json
+          cat > "$RUNNER_TEMP/notes.md" <<'NOTES'
+          Download **dataduck.exe** and double-click it to make a standalone HTML dashboard. Use **Create Power BI project** to export the cleaned snapshot from that same session. Windows x64 and the Evergreen WebView2 runtime are required for the launcher. The existing CLI commands and the explicit `prompt` command are included.
+
+          The Windows Server 2025 smoke measurement used a three-row fixture. It reached the file-picker control in 7.052 s, published the HTML in 0.452 s and exported the project in 0.520 s. The kernel recorded 123,867,136 bytes of peak aggregate commit. The attached JSON includes all recorded metrics. The 4 GB large-workload benchmark is pending.
+
+          The Windows checks covered typed filename rejection inside Explorer, output collisions, export after moving the source, offline startup and scratch cleanup. Power BI Desktop refreshed the exported model, saved an edit and reopened it in a second process.
+
+          [Release build and measurements](https://github.com/Kashumir-Kaiser/DataDuck/actions/runs/46268762916) · [Offline launcher test](https://github.com/Kashumir-Kaiser/DataDuck/actions/runs/46320916054/job/141528589198) · [Power BI Desktop save and reopen](https://github.com/Kashumir-Kaiser/DataDuck/actions/runs/46269898756/job/141368229653)
+          NOTES
+          gh release create desktop-preview.1 dataduck.exe dataduck.exe.sha256 windows-server-2025-smoke.json --target 82bc25a9dbd0c3a15dabad68d68fd02fe98e3f2f --prerelease --latest=false --title 'DataDuck Desktop preview 1 for Windows x64' --notes-file "$RUNNER_TEMP/notes.md"
