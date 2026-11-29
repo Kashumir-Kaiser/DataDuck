@@ -76,6 +76,9 @@ def main():
         standalone.mkdir()
         exe = standalone/'dataduck.exe'
         shutil.copyfile(sys.argv[1],exe)
+        subprocess.run(['powershell','-NoProfile','-Command',
+                        "New-NetFirewallRule -DisplayName DataDuckOffline -Program $env:TEST_EXE -Direction Outbound -Action Block -Profile Any | Out-Null"],
+                       env={**os.environ,'TEST_EXE':str(exe)}, check=True)
         src = root/'sales.csv'
         src.write_text('Make,Price\nA,1\nB,2\n')
         open_from_shell(exe)
@@ -125,6 +128,8 @@ def main():
             print('Repeated HTML, both scratch cleanup paths and external Explorer passed',flush=True)
             print(json.dumps(job.finish()),flush=True)
         except BaseException:
+            for w in Desktop(backend='win32').windows():
+                print('External desktop window', w.class_name(), repr(w.window_text()), flush=True)
             app.diagnostics()
             raise
         finally:
