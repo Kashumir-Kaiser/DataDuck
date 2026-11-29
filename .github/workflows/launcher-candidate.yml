@@ -1,0 +1,30 @@
+name: Standalone Windows launcher verification
+on:
+  push:
+    branches: [launcher-checks]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  launcher:
+    runs-on: windows-2025
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: dataduck-windows-x64
+          run-id: 46228415558
+          github-token: ${{ github.token }}
+          path: bin
+      - shell: powershell
+        run: |
+          Get-ChildItem -Path "${env:ProgramFiles(x86)}\Microsoft\EdgeWebView\Application" -ErrorAction SilentlyContinue | Select-Object Name
+          whoami
+          python -m pip install playwright==1.55.0 pywinauto==0.6.9 psutil==7.1.3
+          python scripts/windows-desktop/launcher.py --exe bin/dataduck.exe --output launcher.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: launcher-verification
+          path: launcher.json

@@ -115,6 +115,12 @@ def open_page(playwright, exe):
         page.locator('#choose').wait_for(timeout=30000)
         return child, page, time.perf_counter()-start
     except BaseException:
+        print('Launcher PID',child.pid,'exit',child.poll(),flush=True)
+        for window in Desktop(backend='win32').windows(process=child.pid,visible_only=False):
+            print('Window',window.class_name(),repr(window.window_text()),flush=True)
+            for control in window.descendants()[:25]:
+                print('Control',control.class_name(),repr(control.window_text()[:500]),flush=True)
+        print('WebView2 children',[(p.pid,p.name()) for p in psutil.Process(child.pid).children(recursive=True)] if child.poll() is None else [],flush=True)
         child.kill()
         raise
 
