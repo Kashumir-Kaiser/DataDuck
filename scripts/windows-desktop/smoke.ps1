@@ -61,25 +61,9 @@ function Write-Diagnostics($process, $stage) {
     } catch { Write-Host "UI diagnostics unavailable: $_" }
 }
 
-# Ask the Desktop control directly; first-run tooltips can retain keyboard focus.
-function Invoke-DesktopButton($window, [string]$label) {
-    $byName = New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::NameProperty,$label)
-    foreach ($node in $window.FindAll([Windows.Automation.TreeScope]::Descendants, $byName)) {
-        if ($node.Current.ControlType -ne [Windows.Automation.ControlType]::Button -or -not $node.Current.IsEnabled -or $node.Current.IsOffscreen) { continue }
-        $pattern = $null
-        if ($node.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
-            Write-Host "Invoking '$label' in $($window.Current.Name)"
-            $pattern.Invoke()
-            return $true
-        }
-    }
-    return $false
-}
-
-function Desktop-Window($process) {
-    $process.Refresh()
-    if ($process.MainWindowHandle -eq [IntPtr]::Zero) { throw 'Desktop has no main window in this user session.' }
-    return [Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
+function Invoke-DesktopButton($process, [string]$label) {
+    python "$PSScriptRoot/desktop-button.py" $process.Id $label
+    return ($LASTEXITCODE -eq 0)
 }
 
 function Start-Report([string]$path) {
@@ -123,14 +107,13 @@ try {
     Write-Diagnostics $desktopProcess loaded
 
     # Make a report edit in Desktop so that the document and its model are dirty.
-    $window = Desktop-Window $desktopProcess
-    if (-not (Invoke-DesktopButton $window 'Text box')) { throw 'The Desktop Insert Text box command is unavailable.' }
+    if (-not (Invoke-DesktopButton $desktopProcess 'Text box')) { throw 'The Desktop Insert Text box command is unavailable.' }
     Start-Sleep -Seconds 1
     if ($shell.AppActivate($desktopProcess.Id)) {
         $shell.SendKeys('DataDuck Desktop acceptance')
         $shell.SendKeys('{ESC}')
     }
-    if (-not (Invoke-DesktopButton $window 'Save')) { throw 'The Quick Access Save button is unavailable.' }
+    if (-not (Invoke-DesktopButton $desktopProcess 'Save')) { throw 'The Quick Access Save button is unavailable.' }
     $until = (Get-Date).AddMinutes(1)
     $persisted = $false
     while ((Get-Date) -lt $until) {
