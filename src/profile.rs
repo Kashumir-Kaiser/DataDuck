@@ -554,9 +554,20 @@ impl Profiler {
                 && c.value.len() > 32_000
                 && c.value.encode_utf16().take(32_001).count() > 32_000
             {
-                let message = format!("{source} row {}, field {:?}: text exceeds the Power BI 32,000 UTF-16 unit limit", row.number, self.headers[c.col]);
-                anyhow::ensure!(self.defer_validation, "{message}");
-                self.incompatibility = Some(message);
+                let reason = "text exceeds the Power BI 32,000 UTF-16 unit limit";
+                anyhow::ensure!(
+                    self.defer_validation,
+                    "{source} row {}, field {:?}: {reason}",
+                    row.number,
+                    self.headers[c.col]
+                );
+                self.incompatibility = Some(format!(
+                    "{} row {}, field {:?} (column {}): {reason}",
+                    clipped(source, 512),
+                    row.number,
+                    clipped(&self.headers[c.col], 512),
+                    c.col + 1
+                ));
             }
             let canonical = export_value(c, self.inference.types[c.col].kind)?;
             let value = canonical.as_ref();

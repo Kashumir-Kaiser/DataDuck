@@ -7,6 +7,7 @@ the executable. Windows UI Automation drives the visible launcher controls.
 import argparse
 import ctypes
 import json
+import mmap
 import os
 from pathlib import Path
 import platform
@@ -85,9 +86,10 @@ class Job:
             data = self.query(9, 144)  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION, x64
             limit = int.from_bytes(data[120:128], 'little')
             peak = int.from_bytes(data[136:144], 'little')
-            assert limit == 1_000_000_000 and 0 < peak <= limit, (limit, peak)
+            requested = 1_000_000_000
+            assert limit == requested - requested % mmap.PAGESIZE and 0 < peak <= limit, (limit, peak)
             assert {'browser','renderer','gpu-process','utility'} <= self.kinds, self.kinds
-            return dict(peak_aggregate_commit=peak, job_limit_bytes=limit,
+            return dict(peak_aggregate_commit=peak, job_limit_bytes=limit, requested_limit_bytes=requested,
                         sampled_peak_simultaneous_private_working_set=self.peak_private_ws,
                         webview2_process_kinds=sorted(self.kinds),sampled_peak_scratch_bytes=self.peak_scratch)
         finally:
@@ -137,11 +139,9 @@ class Launcher:
 
     def enter(self,label,value):
         edit = self.edit(label)
-        edit.set_focus()
-        edit.type_keys('^a{BACKSPACE}',set_foreground=True)
-        if value:
-            edit.type_keys(value,with_spaces=True,set_foreground=True)
-        edit.type_keys('{TAB}')
+        edit.set_edit_text(value)
+        observed = edit.get_value()
+        assert observed == value, f'UIA edit expected {value!r}, observed {observed!r}'
 
     def text(self, text):
         return self.window.child_window(control_type='Text', title_re='.*'+re.escape(text)+'.*')
@@ -159,7 +159,7 @@ class Launcher:
         dialog.wait_not('visible',timeout=20)
         self.button('Add files').wait('visible enabled',timeout=10)
 
-    def close(self):
+    def close(self, strict=False):
         if self.process.poll() is None:
             main = Desktop(backend='win32').window(process=self.process.pid,title='DataDuck',class_name='Tauri Window')
             if main.exists(timeout=1):
@@ -167,9 +167,15 @@ class Launcher:
             try:
                 self.process.wait(timeout=8)
             except subprocess.TimeoutExpired:
+                for window in Desktop(backend='win32').windows(process=self.process.pid,visible_only=True):
+                    print('Window during shutdown',window.window_text(),[c.window_text() for c in window.descendants() if c.class_name()=='Static'],flush=True)
                 self.process.kill()
                 self.process.wait()
+                if strict:
+                    raise AssertionError('The launcher did not close normally')
         self.log.close()
+        if strict:
+            assert self.process.returncode == 0, self.process.returncode
 
 
 def type_selection(dialog, files):
@@ -194,7 +200,7 @@ def verify_picker(app, work):
         type_selection(dialog,[path])
         alert = Desktop(backend='win32').window(process=app.process.pid,title='DataDuck',class_name='#32770')
         alert.wait('visible',timeout=10)
-        alert.child_window(control_id=1).post_message(0x00F5)
+        alert.child_window(title='OK',class_name='Button').post_message(0x00F5)
         alert.wait_not('visible')
         dialog.wait('visible')
     type_selection(dialog,[good])
@@ -204,7 +210,7 @@ def verify_picker(app, work):
     app.pick([good])
     app.pick([other_csv])
     app.text('2 files selected').wait('visible')
-    assert app.edit('Dashboard name').get_value() == 'custom.HTML'
+    assert app.edit('Dashboard name').get_value() == 'custom.HTML', app.edit('Dashboard name').get_value()
     peer = other/'second.tsv'
     peer.write_text('Make\tPrice\nB\t3\n')
     app.pick([other_csv,peer])
@@ -214,6 +220,7 @@ def verify_picker(app, work):
     app.button('Add files').wait('visible enabled')
     app.text('3 files selected').wait('visible')
     (folder/'custom.HTML').touch()
+    app.enter('Dashboard name','another.HTML')
     app.enter('Dashboard name','custom.HTML')
     app.text('already exists').wait('visible')
     app.click('Clear')
@@ -271,7 +278,7 @@ def gui_run(exe, inputs, expected, case, move_input=False, desktop_fixture=None)
         if job and job.handle:
             job.running.set()
             job.worker.join()
-        app.close()
+        app.close(strict=sys.exc_info()[0] is None)
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

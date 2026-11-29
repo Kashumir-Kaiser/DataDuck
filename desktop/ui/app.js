@@ -37,6 +37,7 @@ function drawSelection(value) {
   el('count').textContent = value.count.toLocaleString() + (value.count === 1 ? ' file selected' : ' files selected');
   el('preview').textContent = value.preview.join(' · ') + (value.count > value.preview.length ? ' …' : '');
   el('folder').textContent = value.folder || 'Choose files first';
+  el('name').placeholder = value.automatic;
   el('name').value = manual || value.automatic;
   el('nameError').textContent = '';
   el('form').hidden = false;
@@ -99,7 +100,7 @@ async function runJob(command, name, initial) {
 for (const id of ['choose','add','change']) el(id).onclick = () => action(async () => {
   const value = await invoke('choose', { folder: id === 'change' });
   drawSelection(value);
-  (value.count ? el('add') : el('choose')).focus();
+  setTimeout(() => (value.count ? el('add') : el('choose')).focus(), 0);
 });
 for (const id of ['newReport','clear']) el(id).onclick = () => action(async () => {
   const value = await invoke('reset');
