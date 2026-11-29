@@ -1,8 +1,13 @@
+mod dashboard;
 mod delimited;
+#[cfg(windows)]
+mod desktop;
 mod discovery;
+mod gui_scratch;
 mod layout;
 mod manifest;
 mod model;
+mod naming;
 mod powerbi;
 mod profile;
 #[cfg(windows)]
@@ -44,6 +49,9 @@ enum Command {
     PowerBi(powerbi::Command),
     /// Preview original rows, sheet names, and header detection.
     Inspect(Inspect),
+    /// Open the interactive Windows terminal.
+    #[cfg(windows)]
+    Prompt,
 }
 #[derive(Args)]
 struct Common {
@@ -773,6 +781,7 @@ fn ingest(
     s: &Scratch,
     quiet: bool,
     issues: &mut Option<IssueWriter>,
+    progress: &dyn Fn(dashboard::Phase),
 ) -> Result<Dataset> {
     let mut data = Dataset {
         quiet,
@@ -780,7 +789,13 @@ fn ingest(
         groups: Vec::new(),
         keys: HashMap::new(),
     };
-    for f in files {
+    let total = files.len();
+    for (index, f) in files.into_iter().enumerate() {
+        progress(if extension(&f.path) == "xlsx" {
+            dashboard::Phase::ReadingWorkbook(index + 1, total)
+        } else {
+            dashboard::Phase::ReadingText(index + 1, total)
+        });
         s.check()?;
         if !quiet {
             eprintln!("Reading {} ({} bytes)", f.label, f.path.metadata()?.len());
@@ -878,146 +893,6 @@ impl Group {
     }
 }
 
-fn build(o: Build, mem: &resource::MemoryGuard) -> Result<bool> {
-    let start = std::time::Instant::now();
-    let cfg = config(&o.common)?;
-    let s = scratch(&o.common, &cfg)?;
-    let limit_mib = o.max_html_mib.or(cfg.max_html_mib).unwrap_or(32);
-    ensure!(limit_mib > 0, "--max-html-mib must be positive");
-    let limit = usize::try_from(
-        limit_mib
-            .checked_mul(1 << 20)
-            .context("HTML limit too large")?,
-    )?;
-    let files = discover(&o.inputs, o.recursive, s.path())?;
-    let paths = OutputPaths::validate(&o, &files)?;
-    let mut issues = paths
-        .issues
-        .as_ref()
-        .map(|p| {
-            NamedTempFile::new_in(parent(p)).map(|inner| {
-                BufWriter::new(VolumeWriter {
-                    inner,
-                    dir: parent(p).into(),
-                    until: 0,
-                })
-            })
-        })
-        .transpose()?;
-    let clean = paths
-        .clean
-        .as_ref()
-        .map(|p| {
-            tempfile::Builder::new()
-                .prefix(".dataduck-export-")
-                .tempdir_in(parent(p))
-        })
-        .transpose()?;
-    if let Some(d) = &clean {
-        File::create(d.path().join(".dataduck-export"))?;
-    }
-    if !o.quiet {
-        eprintln!(
-            "Scratch {} ({} GiB limit); {} input files",
-            s.path().display(),
-            o.common.temp_limit_gib.or(cfg.temp_limit_gib).unwrap_or(24),
-            files.len()
-        );
-    }
-    let data = ingest(files, &cfg, &s, o.quiet, &mut issues)?;
-    let mut profiles = Vec::new();
-    let mut sections = Vec::new();
-    for (gi, g) in data.groups.into_iter().enumerate() {
-        let headers: Vec<String> = serde_json::from_reader(BufReader::new(g.headers.open()?))?;
-        s.check()?;
-        if !o.quiet {
-            eprintln!(
-                "Profiling {} ({} columns, {} sources)",
-                g.name,
-                headers.len(),
-                g.parts.len()
-            );
-        }
-        let inf = g.inference(headers.len(), None)?;
-        let mut profiler = Profiler::new(&headers, inf, &s)?;
-        let mut csv = if let Some(d) = &clean {
-            let f = File::create(d.path().join(format!("table-{:04}.csv", gi + 1)))?;
-            let mut wr = csv::WriterBuilder::new()
-                .buffer_capacity(256 << 10)
-                .from_writer(VolumeWriter {
-                    inner: f,
-                    dir: d.path().into(),
-                    until: 0,
-                });
-            wr.write_record(&headers)?;
-            Some(wr)
-        } else {
-            None
-        };
-        for part in g.parts {
-            part.replay(None, |r| {
-                profiler.observe(r, &part.source)?;
-                if let Some(w) = &mut csv {
-                    write_csv(w, r)?;
-                }
-                Ok(())
-            })?;
-        }
-        if let Some(mut w) = csv {
-            w.flush()?;
-            w.get_ref().inner.sync_all()?;
-        }
-        let p = profiler.finish()?;
-        let mut file = BufWriter::with_capacity(128 << 10, s.create()?);
-        serde_json::to_writer(&mut file, &p)?;
-        file.flush()?;
-        let file = file.into_inner().map_err(|e| e.into_error())?.park()?;
-        sections.push(report::TableSection {
-            name: g.name,
-            columns: headers.len(),
-            clean_file: clean.as_ref().map(|_| format!("table-{:04}.csv", gi + 1)),
-            rows: p.rows,
-            profile: file.path().into(),
-        });
-        profiles.push(file);
-    }
-    let partial = data.sources.partial;
-    let mut html = NamedTempFile::new_in(parent(&paths.html))?;
-    {
-        let mut out = BufWriter::new(VolumeWriter {
-            inner: html.as_file_mut(),
-            dir: parent(&paths.html).into(),
-            until: 0,
-        });
-        report::write_report(&mut out, &data.sources, &sections, limit)?;
-        out.flush()?;
-    }
-    html.as_file().sync_all()?;
-    s.check()?;
-    let issues = issues
-        .map(|mut w| -> Result<_> {
-            w.flush()?;
-            w.get_ref().inner.as_file().sync_all()?;
-            Ok(w.into_inner().map_err(|e| e.into_error())?.inner)
-        })
-        .transpose()?;
-    publish(&paths, html, issues, clean, o.overwrite)?;
-    if !o.quiet {
-        eprintln!(
-            "{} accepted rows; peak scratch {} bytes; {}; {:.2}s",
-            data.sources.rows,
-            s.peak(),
-            mem.stats(),
-            start.elapsed().as_secs_f64()
-        );
-    }
-    eprintln!(
-        "{}{}",
-        paths.html.display(),
-        if partial { " (partial report)" } else { "" }
-    );
-    Ok(partial)
-}
 fn publish(
     paths: &OutputPaths,
     html: NamedTempFile,
@@ -1079,7 +954,9 @@ fn install_cancel_handler() -> Result<()> {
 
 fn run_command(cli: Cli, guard: &resource::MemoryGuard) -> Result<bool> {
     match cli.command {
-        Command::Build(o) => build(o, guard),
+        Command::Build(o) => dashboard::build(o, guard),
+        #[cfg(windows)]
+        Command::Prompt => anyhow::bail!("already in the interactive terminal"),
         Command::PowerBi(o) => powerbi::run(o, guard),
         Command::Inspect(o) => {
             inspect(o)?;
@@ -1105,14 +982,18 @@ fn command_exit_code(result: Result<bool>) -> std::process::ExitCode {
 
 fn main() -> std::process::ExitCode {
     #[cfg(windows)]
-    if prompt::should_open() {
-        return command_exit_code(prompt::run().map(|()| false));
+    if std::env::args_os().len() == 1 {
+        return command_exit_code(desktop::launch().map(|()| false));
     }
     let cli = Cli::try_parse().unwrap_or_else(|e| {
         let code = if e.use_stderr() { 64 } else { 0 };
         let _ = e.print();
         std::process::exit(code)
     });
+    #[cfg(windows)]
+    if matches!(cli.command, Command::Prompt) {
+        return command_exit_code(prompt::run().map(|()| false));
+    }
     command_exit_code((|| {
         let guard = resource::MemoryGuard::install()?;
         install_cancel_handler()?;

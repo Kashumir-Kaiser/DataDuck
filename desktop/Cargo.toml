@@ -1,0 +1,11 @@
+[package]
+name = "dataduck-desktop"
+version = "0.2.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+tauri = { version = "2", default-features = false, features = ["wry", "custom-protocol"] }
+
+[build-dependencies]
+tauri-build = "2"

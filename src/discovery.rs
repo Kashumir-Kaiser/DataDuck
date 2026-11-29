@@ -5,13 +5,14 @@ use std::collections::{btree_map::Entry, BTreeMap};
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
+#[derive(Clone)]
 pub struct Input {
     pub path: PathBuf,
     pub label: String,
 }
 
 // Covers the identity index, owned paths, sorting and the final list.
-const MANIFEST_BUDGET: usize = 48 << 20;
+pub(crate) const MANIFEST_BUDGET: usize = 48 << 20;
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum FileId {
     Native(u64, u128),
@@ -29,12 +30,14 @@ fn file_id(path: &Path) -> Result<FileId> {
 #[cfg(windows)]
 fn file_id(path: &Path) -> Result<FileId> {
     use std::mem::{size_of, MaybeUninit};
+    use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
         BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO,
     };
-    let file = std::fs::File::open(path)?;
+    // Identity lookup requires metadata only. The reader opens the data stream once.
+    let file = std::fs::OpenOptions::new().access_mode(0).open(path)?;
     let handle = file.as_raw_handle();
     let mut info = MaybeUninit::<FILE_ID_INFO>::uninit();
     // Both queries fully initialize their output on success. Drop the handle after

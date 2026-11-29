@@ -27,6 +27,11 @@ walkdir = "2"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [target.'cfg(windows)'.dependencies]
+dataduck-desktop = { path = "desktop" }
+tauri = { version = "2", default-features = false, features = ["wry", "custom-protocol"] }
+windows = { version = "0.62", features = ["Win32_UI_Shell_Common", "Win32_System_Com", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_System_Ole", "Win32_System_Variant", "Win32_System_Com_StructuredStorage"] }
+windows-core = "0.62"
+webview2-com = "0.39"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem",
     "Win32_System_Console", "Win32_System_JobObjects",

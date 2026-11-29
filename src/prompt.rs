@@ -1,19 +1,15 @@
-//! The Windows console opens this prompt when DataDuck starts without arguments.
+//! The Windows console opens this prompt for the explicit prompt command.
 use crate::resource::{MemoryGuard, CANCELLED};
 use crate::{command_exit_code, install_cancel_handler, run_command, Cli};
 use anyhow::{ensure, Context, Result};
 use clap::Parser;
 use std::ffi::OsString;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, Write};
 use std::os::windows::ffi::OsStringExt;
 use std::sync::atomic::Ordering;
 use windows_sys::Win32::{Foundation::LocalFree, UI::Shell::CommandLineToArgvW};
 
 const PROMPT: &str = r".\DataDuck ";
-
-pub fn should_open() -> bool {
-    std::env::args_os().nth(1).is_none() && io::stdin().is_terminal() && io::stdout().is_terminal()
-}
 
 fn arguments(line: &str) -> Result<Vec<OsString>> {
     ensure!(!line.contains('\0'), "command contains a NUL character");

@@ -4,7 +4,11 @@ Turn local Excel workbooks and delimited files into a single interactive HTML da
 
 ## Run on Windows
 
-Download `dataduck.exe` from [GitHub Releases](https://github.com/Kashumir-Kaiser/DataDuck/releases) and place it in your project folder. Double-click it to open the DataDuck prompt in that folder. The prompt already displays `.\DataDuck `, so type only the command and its arguments. Wrap paths containing spaces in double quotes.
+Double-click the desktop build of `dataduck.exe` to open the launcher. Choose one or more XLSX, CSV, or TSV files, set the dashboard name and folder, then select **Create dashboard**. **Open dashboard** opens the published HTML in your default browser. The launcher uses the installed [Evergreen WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/).
+
+**Create Power BI project** uses the cleaned data from that dashboard, including when the input has since been moved. A dashboard named `Prices.html` defaults to `PricesBI/PricesBI.pbip`. Successful export, **New report**, and closing DataDuck release the session scratch. A failed export can be retried with a new project folder name.
+
+Run `.\dataduck.exe prompt` for the terminal in the executable’s folder. The prompt displays `.\DataDuck `. Type a command and its arguments, quoting paths that contain spaces.
 
 ```text
 build "Sales data.xlsx" -o "Sales report.html"

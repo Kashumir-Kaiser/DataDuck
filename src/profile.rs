@@ -1,7 +1,7 @@
 //! Full-column inference and exact frequency profiles. Only the active column's
 //! ranked values and bins reside in memory during the final reduction.
 use crate::model::{Cell, Kind, Row, MAX_COLS};
-use crate::resource::{check_cancel, Scratch, ScratchFile};
+use crate::resource::{check_cancel, Scratch};
 use crate::sort::Sorter;
 use anyhow::{bail, ensure, Context, Result};
 use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, SecondsFormat, Utc};
@@ -414,13 +414,13 @@ pub struct Sample {
 /// Sequential column objects, each separated by JSON whitespace. Reopening on
 /// serialization permits cap estimation and rendering without keeping a wide report in RAM.
 pub struct Columns {
-    file: ScratchFile,
+    file: crate::resource::Parked,
     len: usize,
 }
 impl Columns {
     /// Visit summaries in header order while keeping only one column in memory.
     pub fn try_for_each(&self, mut visit: impl FnMut(usize, &Column) -> Result<()>) -> Result<()> {
-        let reader = BufReader::new(self.file.reopen()?);
+        let reader = BufReader::new(self.file.open()?);
         let mut count = 0;
         for value in serde_json::Deserializer::from_reader(reader).into_iter::<Column>() {
             check_cancel()?;
@@ -435,10 +435,11 @@ impl Columns {
 impl Serialize for Columns {
     fn serialize<S: Serializer>(&self, ser: S) -> std::result::Result<S::Ok, S::Error> {
         use serde::ser::Error;
-        let reader = BufReader::new(self.file.reopen().map_err(S::Error::custom)?);
+        let reader = BufReader::new(self.file.open().map_err(S::Error::custom)?);
         let mut seq = ser.serialize_seq(Some(self.len))?;
         let mut n = 0;
         for value in serde_json::Deserializer::from_reader(reader).into_iter::<Column>() {
+            check_cancel().map_err(S::Error::custom)?;
             let mut column = value.map_err(S::Error::custom)?;
             column.evidence = None;
             seq.serialize_element(&column)?;
@@ -473,6 +474,8 @@ pub struct Profiler {
     sample_cap: usize,
     preview: usize,
     powerbi: bool,
+    defer_validation: bool,
+    pub incompatibility: Option<String>,
 }
 fn clipped(value: &str, max: usize) -> String {
     if value.len() <= max {
@@ -518,10 +521,16 @@ impl Profiler {
             sample_cap,
             preview,
             powerbi: false,
+            defer_validation: false,
+            incompatibility: None,
         })
     }
     pub fn enable_powerbi(&mut self) {
         self.powerbi = true;
+    }
+    pub fn defer_powerbi(&mut self) {
+        self.enable_powerbi();
+        self.defer_validation = true;
     }
     pub fn observe(&mut self, row: &Row, source: &str) -> Result<()> {
         self.rows = self.rows.checked_add(1).context("row count overflow")?;
@@ -540,9 +549,14 @@ impl Profiler {
                 *t.reasons.entry(c.value.clone()).or_default() += 1;
                 continue;
             }
-            if self.powerbi && c.value.len() > 32_000 {
-                ensure!(c.value.encode_utf16().take(32_001).count() <= 32_000,
-                    "{source} row {}, field {:?}: text exceeds the Power BI 32,000 UTF-16 unit limit", row.number, self.headers[c.col]);
+            if self.powerbi
+                && self.incompatibility.is_none()
+                && c.value.len() > 32_000
+                && c.value.encode_utf16().take(32_001).count() > 32_000
+            {
+                let message = format!("{source} row {}, field {:?}: text exceeds the Power BI 32,000 UTF-16 unit limit", row.number, self.headers[c.col]);
+                anyhow::ensure!(self.defer_validation, "{message}");
+                self.incompatibility = Some(message);
             }
             let canonical = export_value(c, self.inference.types[c.col].kind)?;
             let value = canonical.as_ref();
@@ -601,7 +615,10 @@ impl Profiler {
         let file = writer.into_inner().map_err(|e| e.into_error())?;
         Ok(Profile {
             rows,
-            columns: Columns { file, len },
+            columns: Columns {
+                file: file.park()?,
+                len,
+            },
             sample,
         })
     }

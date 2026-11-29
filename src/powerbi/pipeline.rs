@@ -71,7 +71,6 @@ fn headers(group: &Group) -> Result<Vec<String>> {
 }
 
 struct InputTable {
-    group: Group,
     id: String,
     rules: TableRules,
     saved: Option<Table>,
@@ -95,7 +94,7 @@ fn schema_mismatch(actual: &[String], tables: &BTreeMap<String, Table>) -> anyho
 }
 
 fn prepare(
-    groups: Vec<Group>,
+    groups: &[Group],
     cfg: &ChartConfig,
     baseline: Option<Contract>,
 ) -> Result<(Vec<InputTable>, BTreeSet<String>)> {
@@ -111,7 +110,7 @@ fn prepare(
     let mut columns_and_tables = 0usize;
     for group in groups {
         resource::check_cancel()?;
-        let names = headers(&group)?;
+        let names = headers(group)?;
         names_bytes += names.iter().map(|s| s.len()).sum::<usize>();
         ensure!(
             names_bytes <= 16 << 20,
@@ -143,7 +142,6 @@ fn prepare(
             .resolve(&sources, &names, &mut used)
             .context(InvalidSettings)?;
         list.push(InputTable {
-            group,
             id,
             rules,
             saved: old,
@@ -155,15 +153,19 @@ fn prepare(
         "schema changed: missing logical tables {:?}; run powerbi export into a fresh folder",
         saved.values().map(|t| &t.name).collect::<Vec<_>>()
     );
-    let mut ranked = list.iter().collect::<Vec<_>>();
-    ranked.sort_unstable_by(|a, b| {
+    let mut ranked: Vec<_> = list.iter().zip(groups).collect();
+    ranked.sort_unstable_by(|(a, ga), (b, gb)| {
         b.rules
             .priority
             .cmp(&a.rules.priority)
-            .then_with(|| b.group.accepted.cmp(&a.group.accepted))
+            .then_with(|| gb.accepted.cmp(&ga.accepted))
             .then_with(|| a.id.cmp(&b.id))
     });
-    let chosen = ranked.into_iter().take(4).map(|g| g.id.clone()).collect();
+    let chosen = ranked
+        .into_iter()
+        .take(4)
+        .map(|(g, _)| g.id.clone())
+        .collect();
     Ok((list, chosen))
 }
 
@@ -202,20 +204,16 @@ fn update_column(table: &mut Table, i: usize, col: &crate::profile::Column) -> R
 
 fn process_table(
     input: InputTable,
+    group: Group,
     chosen: bool,
     dest: &Path,
     writer: &mut SnapshotWriter,
     scratch: &resource::Scratch,
 ) -> Result<(Table, Profile)> {
-    let InputTable {
-        group,
-        id,
-        rules,
-        saved,
-    } = input;
+    let InputTable { id, rules, saved } = input;
     let incoming = headers(&group)?;
     let updating = saved.is_some();
-    let mut table = saved.unwrap_or_else(|| Table {
+    let table = saved.unwrap_or_else(|| Table {
         id,
         name: group.name.clone(),
         fields: vec![],
@@ -290,6 +288,34 @@ fn process_table(
         w.finish()?;
     }
     let profile = profiler.finish()?;
+    let table = write_table(
+        &group,
+        table,
+        &profile,
+        &rules,
+        chosen,
+        updating,
+        order.as_deref(),
+        helpers,
+        dest,
+        writer,
+    )?;
+    Ok((table, profile))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_table(
+    group: &Group,
+    mut table: Table,
+    profile: &Profile,
+    rules: &TableRules,
+    chosen: bool,
+    updating: bool,
+    order: Option<&[usize]>,
+    write_facts: bool,
+    dest: &Path,
+    writer: &mut SnapshotWriter,
+) -> Result<Table> {
     profile.columns.try_for_each(|i, c| {
         writer.profile(&table.name, c, profile.rows)?;
         if updating {
@@ -309,18 +335,18 @@ fn process_table(
         None
     } else {
         Some(planner::plan(
-            &profile,
+            profile,
             &mut table,
-            &rules,
+            rules,
             chosen,
             writer.decisions(),
         )?)
     };
     let pairs = pending.as_ref().map(|p| p.pairs()).unwrap_or_default();
-    let support = if helpers {
+    let support = if write_facts {
         let mut facts = FactWriter::new(dest, &table, &pairs)?;
-        for part in group.parts {
-            part.replay(order.as_deref(), |r| facts.row(r, &part.source))?;
+        for part in &group.parts {
+            part.replay(order, |r| facts.row(r, &part.source))?;
         }
         facts.finish()?
     } else {
@@ -329,7 +355,7 @@ fn process_table(
     if let Some(p) = pending {
         p.finish(&mut table, &support, writer.decisions())?;
     }
-    Ok((table, profile))
+    Ok(table)
 }
 
 pub(crate) fn run(command: Command, mem: &resource::MemoryGuard) -> Result<bool> {
@@ -363,18 +389,19 @@ pub(crate) fn run(command: Command, mem: &resource::MemoryGuard) -> Result<bool>
     } else {
         None
     };
-    let dataset = ingest(files, &cfg, &scratch, opts.quiet, &mut None)?;
-    let (groups, chosen) = prepare(dataset.groups, &charts, baseline)?;
+    let dataset = ingest(files, &cfg, &scratch, opts.quiet, &mut None, &|_| {})?;
+    let (groups, chosen) = prepare(&dataset.groups, &charts, baseline)?;
     let mut snapshot = SnapshotWriter::new(stage.snapshot())?;
     if updating {
         stage.copy_initial_decisions(snapshot.decisions())?;
     }
     let table_names: BTreeMap<_, _> = groups
         .iter()
-        .filter_map(|g| {
+        .zip(&dataset.groups)
+        .filter_map(|(g, source)| {
             g.saved
                 .as_ref()
-                .map(|old| (g.group.name.clone(), old.name.clone()))
+                .map(|old| (source.name.clone(), old.name.clone()))
         })
         .collect();
     dataset.sources.try_for_each(|mut s| {
@@ -390,17 +417,23 @@ pub(crate) fn run(command: Command, mem: &resource::MemoryGuard) -> Result<bool>
     };
     let mut sections = Vec::new();
     let mut html_profiles = Vec::new();
-    for group in groups {
+    for (plan, group) in groups.into_iter().zip(dataset.groups) {
         scratch.check()?;
         if !opts.quiet {
             eprintln!(
                 "Profiling {} ({} accepted rows)",
-                group.group.name, group.group.accepted
+                group.name, group.accepted
             );
         }
-        let selected = chosen.contains(&group.id);
-        let (table, profile) =
-            process_table(group, selected, stage.snapshot(), &mut snapshot, &scratch)?;
+        let selected = chosen.contains(&plan.id);
+        let (table, profile) = process_table(
+            plan,
+            group,
+            selected,
+            stage.snapshot(),
+            &mut snapshot,
+            &scratch,
+        )?;
         if html.is_some() {
             let file = crate::store_json(&scratch, &profile)?;
             sections.push(report::TableSection {
@@ -474,4 +507,68 @@ pub(crate) fn run(command: Command, mem: &resource::MemoryGuard) -> Result<bool>
         }
     );
     Ok(dataset.sources.partial)
+}
+
+/// Create a fresh project exclusively from the published dashboard's private session.
+#[cfg(any(windows, test))]
+pub(crate) fn export_session(
+    session: &crate::dashboard::ReportSession,
+    dest: &Path,
+    progress: &dyn Fn(crate::dashboard::Phase),
+) -> Result<PathBuf> {
+    use crate::dashboard::Phase;
+    ensure!(
+        session.incompatibility.is_none(),
+        "{}",
+        session.incompatibility.as_deref().unwrap_or_default()
+    );
+    progress(Phase::PlanningProject);
+    let stage = Stage::open(dest, false, None)?;
+    let (plans, chosen) = prepare(&session.groups, &ChartConfig::load(None)?, None)?;
+    let mut snapshot = SnapshotWriter::new(stage.snapshot())?;
+    session
+        .sources
+        .try_for_each(|source| snapshot.source(&source))?;
+    let mut contract = Contract {
+        version: 1,
+        template_version: 1,
+        tables: Vec::new(),
+    };
+    for (i, ((plan, group), profile)) in plans
+        .into_iter()
+        .zip(&session.groups)
+        .zip(&session.summaries)
+        .enumerate()
+    {
+        session.scratch.check()?;
+        progress(Phase::WritingFacts(i + 1, session.groups.len()));
+        let selected = chosen.contains(&plan.id);
+        let table = Table {
+            id: plan.id,
+            name: group.name.clone(),
+            fields: vec![],
+            axes: vec![],
+            charts: vec![],
+        };
+        contract.tables.push(write_table(
+            group,
+            table,
+            profile,
+            &plan.rules,
+            selected,
+            false,
+            None,
+            true,
+            stage.snapshot(),
+            &mut snapshot,
+        )?);
+    }
+    snapshot.finish()?;
+    progress(Phase::PublishingProject);
+    session.scratch.check()?;
+    stage.finish(&contract, None)?;
+    Ok(dest.join(format!(
+        "{}.pbip",
+        dest.file_name().unwrap().to_string_lossy()
+    )))
 }

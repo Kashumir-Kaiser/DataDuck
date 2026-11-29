@@ -4,6 +4,8 @@
 //! tier are compacted together so neither input size nor cardinality sets the
 //! number of active merge readers.
 
+#[cfg(test)]
+thread_local! { pub(crate) static PROFILE_SORTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 use crate::model::MAX_CELL;
 use crate::resource::{check_cancel, Scratch, ScratchFile};
 use anyhow::{ensure, Context, Result};
@@ -290,6 +292,8 @@ impl Sorter {
     }
 
     pub(crate) fn finish(mut self, visit: impl FnMut(u32, &[u8], u64) -> Result<()>) -> Result<()> {
+        #[cfg(test)]
+        PROFILE_SORTS.set(PROFILE_SORTS.get() + 1);
         check_cancel()?;
         // Small input can be handled without creating any frequency scratch files.
         if self.tiers.is_empty() {

@@ -180,20 +180,43 @@ impl Drop for ScratchFile {
 }
 
 #[cfg(windows)]
-pub struct MemoryGuard(windows_sys::Win32::Foundation::HANDLE);
+pub struct MemoryGuard(std::os::windows::io::OwnedHandle);
 #[cfg(windows)]
 impl MemoryGuard {
     pub fn install() -> Result<Self> {
+        Self::limit(false)
+    }
+    pub fn for_launcher() -> Result<Self> {
+        Self::limit(true)
+    }
+    fn limit(aggregate: bool) -> Result<Self> {
+        use std::os::windows::io::FromRawHandle;
         use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::{JobObjects::*, Threading::GetCurrentProcess};
         unsafe {
-            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            let name: Vec<u16> = format!(r"Local\DataDuck.GUI.{}", std::process::id())
+                .encode_utf16()
+                .chain([0])
+                .collect();
+            let job = CreateJobObjectW(
+                std::ptr::null(),
+                if aggregate {
+                    name.as_ptr()
+                } else {
+                    std::ptr::null()
+                },
+            );
             if job.is_null() {
                 return Err(io::Error::last_os_error()).context("create Windows memory job");
             }
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY;
-            info.ProcessMemoryLimit = 1_000_000_000;
+            if aggregate {
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_JOB_MEMORY;
+                info.JobMemoryLimit = 1_000_000_000;
+            } else {
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+                info.ProcessMemoryLimit = 1_000_000_000;
+            }
             if SetInformationJobObject(
                 job,
                 JobObjectExtendedLimitInformation,
@@ -204,9 +227,11 @@ impl MemoryGuard {
             {
                 let e = io::Error::last_os_error();
                 CloseHandle(job);
-                return Err(e).context("install 1 GB Windows process memory limit");
+                return Err(e).context("install Windows memory limit");
             }
-            Ok(Self(job))
+            Ok(Self(std::os::windows::io::OwnedHandle::from_raw_handle(
+                job,
+            )))
         }
     }
     pub fn stats(&self) -> String {
@@ -226,10 +251,21 @@ impl MemoryGuard {
     }
 }
 #[cfg(windows)]
-impl Drop for MemoryGuard {
-    fn drop(&mut self) {
+impl MemoryGuard {
+    pub fn contains(&self, pid: u32) -> Result<bool> {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::System::{JobObjects::IsProcessInJob, Threading::*};
         unsafe {
-            windows_sys::Win32::Foundation::CloseHandle(self.0);
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return Err(io::Error::last_os_error()).context("open WebView2 process");
+            }
+            let process = OwnedHandle::from_raw_handle(handle);
+            let mut member = 0;
+            if IsProcessInJob(process.as_raw_handle(), self.0.as_raw_handle(), &mut member) == 0 {
+                return Err(io::Error::last_os_error()).context("query WebView2 job membership");
+            }
+            Ok(member != 0)
         }
     }
 }

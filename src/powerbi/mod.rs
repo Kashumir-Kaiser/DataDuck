@@ -1,3 +1,5 @@
+#[cfg(any(windows, test))]
+pub(crate) use pipeline::export_session;
 mod facts;
 mod pipeline;
 mod planner;

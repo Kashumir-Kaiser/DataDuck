@@ -81,30 +81,7 @@ fn hash_copy(mut source: impl Read, mut dest: impl Write) -> Result<String> {
 }
 
 fn valid_project_name(name: &str) -> bool {
-    let stem = name
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .trim_end()
-        .to_ascii_uppercase();
-    let reserved = matches!(
-        stem.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) || ["COM", "LPT"].iter().any(|prefix| {
-        stem.strip_prefix(prefix).is_some_and(|tail| {
-            matches!(
-                tail,
-                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
-            )
-        })
-    });
-    !name.is_empty()
-        && !reserved
-        && !name.ends_with([' ', '.'])
-        && name.encode_utf16().count() + ".SemanticModel".len() <= 255
-        && !name
-            .chars()
-            .any(|c| c.is_control() || r#"<>:"/\|?*"#.contains(c))
+    crate::naming::valid_component(name, ".SemanticModel".len())
 }
 
 fn unoccupied(path: &Path) -> Result<()> {

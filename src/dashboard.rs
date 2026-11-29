@@ -1,0 +1,395 @@
+//! Typed HTML-first engine entry points shared by the terminal and Windows launcher.
+use super::*;
+
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(tag = "phase", content = "counts")]
+pub(crate) enum Phase {
+    ReadingWorkbook(usize, usize),
+    ReadingText(usize, usize),
+    Profiling(usize, usize),
+    WritingHtml,
+    #[cfg(any(windows, test))]
+    PlanningProject,
+    #[cfg(any(windows, test))]
+    WritingFacts(usize, usize),
+    #[cfg(any(windows, test))]
+    PublishingProject,
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) struct ReportSession {
+    pub html: PathBuf,
+    pub sources: manifest::Catalog,
+    pub groups: Vec<Group>,
+    pub summaries: Vec<profile::Profile>,
+    pub scratch: Scratch,
+    pub incompatibility: Option<String>,
+}
+
+struct BuildResult {
+    partial: bool,
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    session: Option<ReportSession>,
+}
+
+pub(super) fn build(o: Build, guard: &resource::MemoryGuard) -> Result<bool> {
+    Ok(render(o, None, Some(guard), &|_| {})?.partial)
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn create(
+    files: Vec<Input>,
+    output: PathBuf,
+    session_root: &Path,
+    progress: &dyn Fn(Phase),
+) -> Result<ReportSession> {
+    let options = Build {
+        output,
+        inputs: vec![],
+        recursive: false,
+        overwrite: false,
+        quiet: true,
+        clean_dir: None,
+        issues: None,
+        max_html_mib: None,
+        common: Common {
+            config: None,
+            temp_dir: Some(session_root.into()),
+            temp_limit_gib: None,
+        },
+    };
+    render(options, Some(files), None, progress)?
+        .session
+        .context("missing retained dashboard")
+}
+fn render(
+    o: Build,
+    selection: Option<Vec<Input>>,
+    mem: Option<&resource::MemoryGuard>,
+    progress: &dyn Fn(Phase),
+) -> Result<BuildResult> {
+    let retain = selection.is_some();
+    let start = std::time::Instant::now();
+    let cfg = config(&o.common)?;
+    let creation_lock = if retain {
+        Some(gui_scratch::coordinate(
+            o.common
+                .temp_dir
+                .as_deref()
+                .context("missing GUI scratch root")?,
+        )?)
+    } else {
+        None
+    };
+    let s = scratch(&o.common, &cfg)?;
+    drop(creation_lock);
+    let limit_mib = o.max_html_mib.or(cfg.max_html_mib).unwrap_or(32);
+    ensure!(limit_mib > 0, "--max-html-mib must be positive");
+    let limit = usize::try_from(
+        limit_mib
+            .checked_mul(1 << 20)
+            .context("HTML limit too large")?,
+    )?;
+    let files = match selection {
+        Some(files) => files,
+        None => discover(&o.inputs, o.recursive, s.path())?,
+    };
+    let paths = OutputPaths::validate(&o, &files)?;
+    let mut issues = paths
+        .issues
+        .as_ref()
+        .map(|p| {
+            NamedTempFile::new_in(parent(p)).map(|inner| {
+                BufWriter::new(VolumeWriter {
+                    inner,
+                    dir: parent(p).into(),
+                    until: 0,
+                })
+            })
+        })
+        .transpose()?;
+    let clean = paths
+        .clean
+        .as_ref()
+        .map(|p| {
+            tempfile::Builder::new()
+                .prefix(".dataduck-export-")
+                .tempdir_in(parent(p))
+        })
+        .transpose()?;
+    if let Some(d) = &clean {
+        File::create(d.path().join(".dataduck-export"))?;
+    }
+    if !o.quiet {
+        eprintln!(
+            "Scratch {} ({} GiB limit); {} input files",
+            s.path().display(),
+            o.common.temp_limit_gib.or(cfg.temp_limit_gib).unwrap_or(24),
+            files.len()
+        );
+    }
+    let data = ingest(files, &cfg, &s, o.quiet, &mut issues, progress)?;
+    let mut profiles = Vec::new();
+    let mut sections = Vec::new();
+    let mut retained = Vec::new();
+    let mut summaries = Vec::new();
+    let mut incompatibility = None;
+    let total = data.groups.len();
+    for (gi, mut g) in data.groups.into_iter().enumerate() {
+        progress(Phase::Profiling(gi + 1, total));
+        let headers: Vec<String> = serde_json::from_reader(BufReader::new(g.headers.open()?))?;
+        s.check()?;
+        if !o.quiet {
+            eprintln!(
+                "Profiling {} ({} columns, {} sources)",
+                g.name,
+                headers.len(),
+                g.parts.len()
+            );
+        }
+        let inf = g.inference(headers.len(), None)?;
+        let mut profiler = Profiler::new(&headers, inf, &s)?;
+        if retain {
+            profiler.defer_powerbi();
+        }
+        let mut csv = if let Some(d) = &clean {
+            let f = File::create(d.path().join(format!("table-{:04}.csv", gi + 1)))?;
+            let mut wr = csv::WriterBuilder::new()
+                .buffer_capacity(256 << 10)
+                .from_writer(VolumeWriter {
+                    inner: f,
+                    dir: d.path().into(),
+                    until: 0,
+                });
+            wr.write_record(&headers)?;
+            Some(wr)
+        } else {
+            None
+        };
+        for mut part in std::mem::take(&mut g.parts) {
+            part.replay(None, |r| {
+                profiler.observe(r, &part.source)?;
+                if let Some(w) = &mut csv {
+                    write_csv(w, r)?;
+                }
+                Ok(())
+            })?;
+            if retain {
+                // Only the column order is needed on the next replay.
+                let (map, _): (Vec<usize>, serde::de::IgnoredAny) =
+                    serde_json::from_reader(BufReader::new(part.hints.open()?))?;
+                part.hints = store_json(&s, &(map, ()))?;
+                g.parts.push(part);
+            }
+        }
+        if let Some(mut w) = csv {
+            w.flush()?;
+            w.get_ref().inner.sync_all()?;
+        }
+        if incompatibility.is_none() {
+            incompatibility = profiler.incompatibility.take();
+        }
+        let mut p = profiler.finish()?;
+        let mut file = BufWriter::with_capacity(128 << 10, s.create()?);
+        serde_json::to_writer(&mut file, &p)?;
+        file.flush()?;
+        let file = file.into_inner().map_err(|e| e.into_error())?.park()?;
+        sections.push(report::TableSection {
+            name: g.name.clone(),
+            columns: headers.len(),
+            clean_file: clean.as_ref().map(|_| format!("table-{:04}.csv", gi + 1)),
+            rows: p.rows,
+            profile: file.path().into(),
+        });
+        profiles.push(file);
+        if retain {
+            p.sample = Vec::new();
+            retained.push(g);
+            summaries.push(p);
+        }
+    }
+    let partial = data.sources.partial;
+    progress(Phase::WritingHtml);
+    let mut html = NamedTempFile::new_in(parent(&paths.html))?;
+    {
+        let mut out = BufWriter::new(VolumeWriter {
+            inner: html.as_file_mut(),
+            dir: parent(&paths.html).into(),
+            until: 0,
+        });
+        report::write_report(&mut out, &data.sources, &sections, limit)?;
+        out.flush()?;
+    }
+    html.as_file().sync_all()?;
+    s.check()?;
+    let issues = issues
+        .map(|mut w| -> Result<_> {
+            w.flush()?;
+            w.get_ref().inner.as_file().sync_all()?;
+            Ok(w.into_inner().map_err(|e| e.into_error())?.inner)
+        })
+        .transpose()?;
+    publish(&paths, html, issues, clean, o.overwrite)?;
+    if !o.quiet {
+        eprintln!(
+            "{} accepted rows; peak scratch {} bytes; {}; {:.2}s",
+            data.sources.rows,
+            s.peak(),
+            mem.map(|m| m.stats()).unwrap_or_default(),
+            start.elapsed().as_secs_f64()
+        );
+    }
+    eprintln!(
+        "{}{}",
+        paths.html.display(),
+        if partial { " (partial report)" } else { "" }
+    );
+    Ok(BuildResult {
+        partial,
+        session: retain.then(|| ReportSession {
+            html: paths.html,
+            sources: data.sources,
+            groups: retained,
+            summaries,
+            scratch: s,
+            incompatibility,
+        }),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    fn input_files(inputs: &[PathBuf], root: &Path) -> Result<Vec<Input>> {
+        discover(inputs, false, root)
+    }
+
+    #[test]
+    fn source_move_collision_retry_and_cli_parity() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        let inputs = [dir.join("sales.csv"), dir.join("damaged.xlsx")];
+        fs::write(&inputs[0], "Make,Price,Day,Serial\nA,10.25,2025-01-01,0001\nB,20.75,2025-02-05,0002\nA,30,2025-03-09,0003\n")?;
+        fs::write(&inputs[1], "invalid zip")?;
+        let reference = dir.join("cli.html");
+        let guard = resource::MemoryGuard::install()?;
+        let cli = |command: &str, extra: &[&str], output: &Path| -> Result<bool> {
+            let mut args: Vec<OsString> = vec!["dataduck".into(), command.into()];
+            args.extend(extra.iter().map(OsString::from));
+            args.extend(inputs.iter().map(|p| p.as_os_str().to_owned()));
+            args.push("-o".into());
+            args.push(output.into());
+            run_command(Cli::try_parse_from(args)?, &guard)
+        };
+        assert!(cli("build", &[], &reference)?);
+        let fresh = dir.join("fresh");
+        assert!(cli("powerbi", &["export"], &fresh)?);
+        let root = dir.join("sessions");
+        let report = create(
+            input_files(&inputs, &root)?,
+            dir.join("gui.html"),
+            &root,
+            &|_| {},
+        )?;
+        assert_eq!(report.sources.rows, 3);
+        assert_eq!(report.sources.skipped, 1);
+        assert_eq!(fs::read(&report.html)?, fs::read(&reference)?);
+        for p in &inputs {
+            fs::rename(p, p.with_extension("moved"))?;
+        }
+        let before = crate::sort::PROFILE_SORTS.get();
+        assert!(powerbi::export_session(&report, &fresh, &|_| {}).is_err());
+        let dest = dir.join("PricesBI");
+        let pbip = powerbi::export_session(&report, &dest, &|_| {})?;
+        assert!(pbip.is_file());
+        assert_eq!(crate::sort::PROFILE_SORTS.get(), before);
+        for relative in ["DataDuck/contract.json", "DataDuck/snapshots"] {
+            let a = fresh.join(relative);
+            if a.is_file() {
+                assert_eq!(fs::read(&a)?, fs::read(dest.join(relative))?);
+            } else {
+                for entry in walkdir::WalkDir::new(&a) {
+                    let entry = entry?;
+                    if entry.file_type().is_file() {
+                        assert_eq!(
+                            fs::read(entry.path())?,
+                            fs::read(dest.join(entry.path().strip_prefix(&fresh)?))?
+                        );
+                    }
+                }
+            }
+        }
+        let run_dir = report.scratch.path().to_owned();
+        drop(report);
+        assert!(!run_dir.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn incompatible_text_finishes_dashboard() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let src = t.path().join("text.csv");
+        fs::write(&src, format!("Text,Value\n{},1\n", "🦆".repeat(16_001)))?;
+        let root = t.path().join("sessions");
+        let report = create(
+            input_files(&[src], &root)?,
+            t.path().join("text.html"),
+            &root,
+            &|_| {},
+        )?;
+        assert!(report.html.is_file());
+        let reason = report.incompatibility.as_ref().unwrap();
+        assert!(reason.contains("text.csv row 2") && reason.contains("Text"));
+        assert!(powerbi::export_session(&report, &t.path().join("TextBI"), &|_| {}).is_err());
+        Ok(())
+    }
+
+    // Opt-in fixture runner also leaves a deferred project for external Microsoft validators.
+    #[test]
+    #[ignore = "requires the original automobile workbook and a fresh output directory"]
+    fn automobile_acceptance() -> Result<()> {
+        let input = PathBuf::from(
+            std::env::var_os("DATADUCK_AUTOMOBILE").context("set DATADUCK_AUTOMOBILE")?,
+        );
+        let output =
+            PathBuf::from(std::env::var_os("DATADUCK_RESULTS").context("set DATADUCK_RESULTS")?);
+        fs::create_dir(&output)?;
+        let t = tempfile::tempdir()?;
+        let copy = t.path().join("Automobile-Dataset.xlsx");
+        fs::copy(&input, &copy)?;
+        let root = t.path().join("sessions");
+        let report = create(
+            input_files(std::slice::from_ref(&copy), &root)?,
+            output.join("Automobile-Dataset.html"),
+            &root,
+            &|_| {},
+        )?;
+        assert_eq!((report.sources.rows, report.sources.skipped), (5500, 2));
+        let mut missing = None;
+        for profile in &report.summaries {
+            profile.columns.try_for_each(|_, c| {
+                if c.name
+                    .replace(['_', ' '], "")
+                    .eq_ignore_ascii_case("enginesize")
+                {
+                    missing = Some(c.missing);
+                }
+                Ok(())
+            })?;
+        }
+        assert_eq!(missing, Some(844));
+        report.sources.try_for_each(|s| {
+            if s.status == "skipped" {
+                println!("Skipped worksheet {:?}: {}", s.sheet, s.message);
+            }
+            Ok(())
+        })?;
+        fs::rename(&copy, copy.with_extension("moved"))?;
+        let sorts = crate::sort::PROFILE_SORTS.get();
+        powerbi::export_session(&report, &output.join("Automobile-DatasetBI"), &|_| {})?;
+        assert_eq!(crate::sort::PROFILE_SORTS.get(), sorts);
+        Ok(())
+    }
+}

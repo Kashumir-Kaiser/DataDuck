@@ -75,6 +75,7 @@ fn measure_profile(path: &Path) -> Result<ProfileSize> {
     let mut sample_key = false;
     let mut start = None;
     loop {
+        crate::resource::check_cancel()?;
         let n = file.read(&mut buffer)?;
         if n == 0 {
             break;

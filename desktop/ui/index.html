@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>DataDuck</title>
+  <link rel="stylesheet" href="app.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header><img src="duck.png" alt="" width="38" height="38"><h1>DataDuck</h1></header>
+  <main>
+    <form id="form">
+      <h2 id="inputs">Input files</h2>
+      <button type="button" id="choose" class="picker" aria-describedby="formats">
+        <strong>Choose files…</strong><span id="formats">Excel workbook (.xlsx), CSV, or TSV</span>
+      </button>
+      <section id="selection" aria-labelledby="inputs" hidden>
+        <strong id="count"></strong><p id="preview"></p>
+        <div class="actions"><button type="button" id="add">Add files</button><button type="button" id="clear">Clear</button></div>
+      </section>
+      <label for="name">Dashboard name</label>
+      <input id="name" autocomplete="off" spellcheck="false" aria-describedby="nameError" disabled>
+      <p class="error" id="nameError" role="status"></p>
+      <div class="save"><span>Save to</span><span id="folder">Choose files first</span><button type="button" class="link" id="change" disabled>Change folder…</button></div>
+      <footer><button class="primary" id="create" disabled>Create dashboard</button></footer>
+    </form>
+    <section id="result" hidden>
+      <h2 tabindex="-1" id="report"></h2><p id="totals"></p>
+      <div class="actions"><button id="openDashboard">Open dashboard</button></div>
+      <div id="export">
+        <label for="projectName">Power BI project folder</label>
+        <input id="projectName" spellcheck="false" aria-describedby="projectError">
+        <p class="error" role="status" id="projectError"></p>
+        <button id="createProject" class="primary">Create Power BI project</button>
+      </div>
+      <div id="projectReady" hidden><h2 id="projectTitle"></h2>
+        <div class="actions"><button id="openProject" class="primary">Open project</button><button id="showFolder">Show in folder</button></div>
+      </div>
+      <div class="new"><button id="newReport">New report</button><span id="release">New report releases temporary data.</span></div>
+    </section>
+    <div id="busy" hidden><span class="spinner" aria-hidden="true"></span><span id="progress" role="status"></span><button id="cancel">Cancel</button></div>
+    <p class="error" id="error" role="alert"></p>
+  </main>
+</body>
+</html>

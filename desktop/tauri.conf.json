@@ -1,0 +1,15 @@
+{
+  "productName": "DataDuck",
+  "version": "0.2.0",
+  "identifier": "com.kashumirkaiser.dataduck",
+  "build": { "frontendDist": "ui" },
+  "app": {
+    "withGlobalTauri": true,
+    "security": {
+      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'self' data:; style-src 'self'; script-src 'self'",
+      "capabilities": [{"identifier":"launcher","windows":["main"],"permissions":["core:event:allow-listen","core:event:allow-unlisten"]}]
+    },
+    "windows": []
+  },
+  "bundle": {"active": false,"icon":["../assets/dataduck.ico"]}
+}

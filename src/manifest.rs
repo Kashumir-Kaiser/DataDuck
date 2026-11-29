@@ -39,6 +39,7 @@ pub struct Catalog {
     file: BufWriter<ScratchFile>,
     pub rows: u64,
     pub partial: bool,
+    pub skipped: usize,
     count: usize,
 }
 impl Catalog {
@@ -47,6 +48,7 @@ impl Catalog {
             file: BufWriter::new(s.create()?),
             rows: 0,
             partial: false,
+            skipped: 0,
             count: 0,
         })
     }
@@ -54,6 +56,7 @@ impl Catalog {
         serde_json::to_writer(&mut self.file, s)?;
         self.file.write_all(b"\n")?;
         self.rows += s.rows;
+        self.skipped += usize::from(s.status == "skipped");
         self.partial |= s.status != "complete";
         self.count += 1;
         Ok(())
@@ -85,6 +88,7 @@ impl SourceList for Catalog {
         let mut count = 0;
         w.write_all(b"[")?;
         loop {
+            crate::resource::check_cancel()?;
             line.clear();
             if input.read_until(b'\n', &mut line)? == 0 {
                 break;

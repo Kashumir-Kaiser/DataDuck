@@ -1,4 +1,4 @@
-//! Exercise the zero-argument launcher in a fresh Windows console.
+//! Exercise the explicit prompt in a fresh Windows console.
 #![cfg(windows)]
 
 use std::fs::{self, File, OpenOptions};
@@ -65,6 +65,7 @@ impl Session {
         let input = OpenOptions::new().read(true).write(true).open("CONIN$")?;
         let output = OpenOptions::new().read(true).write(true).open("CONOUT$")?;
         let child = Command::new(exe)
+            .arg("prompt")
             .current_dir(cwd)
             .stdin(input.try_clone()?)
             .stdout(output.try_clone()?)
@@ -257,8 +258,9 @@ fn run_prompt_in_owned_console() {
 }
 
 #[test]
-fn no_arguments_with_redirected_io_still_print_usage_and_exit() {
+fn missing_inspect_input_with_redirected_io_prints_usage_and_exits() {
     let output = Command::new(env!("CARGO_BIN_EXE_dataduck"))
+        .arg("inspect")
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(64));

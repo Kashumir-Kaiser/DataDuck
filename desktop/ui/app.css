@@ -1,0 +1,40 @@
+:root { color-scheme:light; font: 14px/1.45 Inter, "Segoe UI", sans-serif; color:#192e29; background:#fafbf8; }
+* { box-sizing:border-box; }
+body { max-width:48rem; margin:0 auto; padding:22px 28px; }
+header { display:flex; align-items:center; gap:10px; margin-bottom:22px; }
+h1 { font-size:26px; letter-spacing:-1px; margin:0; line-height:1.1; }
+h2, label { display:block; font-size:14px; font-weight:650; margin:0 0 7px; }
+button,input { font:inherit; }
+button { padding:6px 12px; border:1px solid #a9b8ae; background:#fff; color:inherit; border-radius:6px; cursor:pointer; }
+button:hover:enabled { background:#eef3ed; }
+button:focus-visible,input:focus-visible { outline:3px solid #277b6a; outline-offset:3px; }
+button:disabled { cursor:default; opacity:.52; }
+button.primary { background:#215546; color:#fff; border-color:#215546; font-weight:600; padding:9px 17px; }
+button.primary:hover:enabled { background:#163e33; }
+.picker,#selection { width:100%; padding:16px 18px; background:#eff4ee; border:1px dashed #839c8b; border-radius:8px; text-align:left; margin-bottom:19px; }
+.picker strong,.picker span { display:block; }
+.picker span,#preview,#totals,.new span { color:#485e52; }
+#selection .actions { margin-top:8px; }
+p { margin:4px 0 10px; }
+#preview,#folder,#report,#projectTitle { overflow-wrap:anywhere; }
+input { display:block; width:100%; color:inherit; background:#fff; border:1px solid #a9b8ae; border-radius:6px; padding:8px 10px; }
+input[aria-invalid=true] { border-color:#aa382a; }
+.save,.actions,.new,#busy { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+.save { margin-top:13px; }
+.save span:first-child { font-weight:600; }
+#folder { flex:1; min-width:80px; }
+.link { padding:4px 0; color:#225843; text-decoration:underline; border:0; background:transparent; }
+footer,.new { margin-top:20px; border-top:1px solid #dbe2da; padding-top:14px; }
+footer { text-align:right; }
+#report,#projectTitle { font-size:18px; }
+#export,#projectReady { margin-top:20px; }
+#createProject { margin-top:10px; }
+.new span { font-size:12px; }
+.error { color:#9b342a; overflow-wrap:anywhere; }
+.error:empty { display:none; }
+#busy { margin-top:10px; }
+#cancel { margin-left:auto; }
+.spinner { width:16px; height:16px; border:2px solid #b4c9ba; border-top-color:#215546; border-radius:50%; animation:turn 1s linear infinite; }
+@keyframes turn { to { transform:rotate(360deg); } }
+@media(prefers-reduced-motion:reduce) { .spinner { animation:none; } }
+[hidden] { display:none !important; }
