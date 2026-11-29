@@ -14,9 +14,9 @@ jobs:
       - name: Check fixed-memory guest support on this Windows host
         shell: powershell
         run: |
-          Get-CimInstance Win32_ComputerSystem | Select-Object Model,TotalPhysicalMemory,HypervisorPresent
-          Get-CimInstance Win32_Processor | Select-Object Name,VirtualizationFirmwareEnabled,SecondLevelAddressTranslationExtensions,VMMonitorModeExtensions
-          Get-WindowsFeature Hyper-V | Select-Object Name,InstallState
-          Get-Command Get-VMHost -ErrorAction SilentlyContinue | Select-Object Name
-          Get-Volume -DriveLetter C,D | Select-Object DriveLetter,SizeRemaining
+          Get-CimInstance Win32_ComputerSystem | Select-Object Model,TotalPhysicalMemory,HypervisorPresent | ConvertTo-Json -Compress
+          Get-CimInstance Win32_Processor | Select-Object Name,VirtualizationFirmwareEnabled,SecondLevelAddressTranslationExtensions,VMMonitorModeExtensions | ConvertTo-Json -Compress
+          Get-WindowsFeature Hyper-V | Select-Object Name,InstallState | ConvertTo-Json -Compress
+          Get-Command Get-VMHost -ErrorAction SilentlyContinue | Select-Object Name | ConvertTo-Json -Compress
+          Get-Volume -DriveLetter C,D | Select-Object DriveLetter,SizeRemaining | ConvertTo-Json -Compress
           exit 0
