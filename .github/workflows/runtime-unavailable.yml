@@ -1,0 +1,63 @@
+name: Windows launcher without an available WebView2 runtime
+on:
+  push:
+    branches: [check-webview-runtime]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  runtime:
+    runs-on: windows-2025
+    timeout-minutes: 7
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dataduck-windows-x64
+          run-id: 46350720846
+          github-token: ${{ github.token }}
+          path: bin
+      - run: python -m pip install pywinauto==0.6.9
+      - name: Verify the native message and CLI with no available Evergreen registration
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $client='{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+          # Identify the Evergreen client by the installed product name, across both registry views.
+          $keys = @('HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients','HKLM:\SOFTWARE\Microsoft\EdgeUpdate\Clients','HKCU:\SOFTWARE\Microsoft\EdgeUpdate\Clients') |
+            Where-Object {Test-Path $_} | ForEach-Object { Get-ChildItem $_ } |
+            Where-Object { (Get-ItemProperty -LiteralPath $_.PSPath).name -match 'WebView2' }
+          if (!$keys) { throw 'Could not identify the installed WebView2 registration' }
+          $versions=@{}
+          try {
+            foreach($key in $keys) {
+              $versions[$key.PSPath] = (Get-ItemProperty -LiteralPath $key.PSPath).pv
+              Remove-ItemProperty -LiteralPath $key.PSPath -Name pv
+            }
+            @'
+          import pathlib, subprocess, tempfile
+          from pywinauto import Desktop
+          exe = str(pathlib.Path('bin/dataduck.exe').resolve())
+          with tempfile.TemporaryDirectory() as root:
+              p=pathlib.Path(root)
+              dataset=p/'sales.csv'
+              dataset.write_text('Make,Price\nFord,10\n')
+              result=subprocess.run([exe,'build',str(dataset),'-o',str(p/'sales.html')],capture_output=True)
+              assert result.returncode==0 and (p/'sales.html').exists(),result.stderr
+              print('Redirected CLI build succeeded')
+              child=subprocess.Popen([exe])
+              try:
+                  warning=Desktop(backend='win32').window(process=child.pid,title='DataDuck',class_name='#32770')
+                  warning.wait('visible',timeout=30)
+                  message=' '.join(x.window_text() for x in warning.descendants())
+                  assert 'https://developer.microsoft.com/microsoft-edge/webview2/' in message,message
+                  print(message)
+                  warning.child_window(title='OK',class_name='Button').click()
+                  assert child.wait(timeout=10)!=0
+              finally:
+                  if child.poll() is None: child.kill()
+          '@ | Set-Content -Encoding utf8 "$env:RUNNER_TEMP/checkruntime.py"
+            python "$env:RUNNER_TEMP/checkruntime.py"
+            if ($LASTEXITCODE) { throw 'Runtime-unavailable acceptance failed' }
+          } finally {
+            foreach($key in $versions.Keys) { Set-ItemProperty -LiteralPath $key -Name pv -Value $versions[$key] }
+          }
