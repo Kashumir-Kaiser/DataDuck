@@ -39,7 +39,8 @@ try {
     Run 'bcdboot.exe' @('W:\Windows','/s','S:','/f','UEFI')
     $payload = New-Item -ItemType Directory W:\bench
     Copy-Item bin\dataduck.exe $payload
-    if ((Get-FileHash "$payload\dataduck.exe").Hash -ne '179252ede7470cfce50fc76fd80df5e2c828f972e40fbd010336427eada97f1d') { throw 'Unexpected candidate' }
+    $expected = ((Get-Content -Raw bin\dataduck.exe.sha256).Trim() -split '\s+')[0]
+    if ($expected -notmatch '^[0-9a-f]{64}$' -or (Get-FileHash "$payload\dataduck.exe").Hash -ne $expected) { throw 'Unexpected candidate' }
     Download 'https://github.com/Kashumir-Kaiser/DataDuck/releases/download/v0.2.0/dataduck.exe' "$payload\baseline.exe"
     if ((Get-FileHash "$payload\baseline.exe").Hash -ne '3c281de552aad0fb8fe1204953e1579a3520018eb28d933b14fb705ee541ce6c') { throw 'Unexpected v0.2.0 baseline' }
     Copy-Item scripts "$payload\scripts" -Recurse
