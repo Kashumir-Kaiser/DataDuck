@@ -21,7 +21,7 @@ jobs:
         shell: powershell
         run: |
           $ErrorActionPreference='Stop'
-          $client='{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+          $moved=@{}
           # Identify the Evergreen client by the installed product name, across both registry views.
           $keys = @('HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients','HKLM:\SOFTWARE\Microsoft\EdgeUpdate\Clients','HKCU:\SOFTWARE\Microsoft\EdgeUpdate\Clients') |
             Where-Object {Test-Path $_} | ForEach-Object { Get-ChildItem $_ } |
@@ -32,6 +32,12 @@ jobs:
             foreach($key in $keys) {
               $versions[$key.PSPath] = (Get-ItemProperty -LiteralPath $key.PSPath).pv
               Remove-ItemProperty -LiteralPath $key.PSPath -Name pv
+            }
+            $installs = @("${env:ProgramFiles(x86)}\Microsoft\EdgeWebView\Application","$env:ProgramFiles\Microsoft\EdgeWebView\Application","$env:LOCALAPPDATA\Microsoft\EdgeWebView\Application") | Where-Object { Test-Path $_ }
+            foreach ($dir in $installs) {
+              $temp = $dir+'-DataDuck-runtime-test'
+              Move-Item -LiteralPath $dir -Destination $temp -ErrorAction Stop
+              $moved[$temp]=$dir
             }
             @'
           import pathlib, subprocess, tempfile
@@ -53,11 +59,16 @@ jobs:
                   print(message)
                   warning.child_window(title='OK',class_name='Button').click()
                   assert child.wait(timeout=10)!=0
+              except BaseException:
+                  for w in Desktop(backend='win32').windows(process=child.pid):
+                      print(w.class_name(),repr(w.window_text()),[(k.class_name(),k.window_text()[:250]) for k in w.descendants()[:8]])
+                  raise
               finally:
                   if child.poll() is None: child.kill()
           '@ | Set-Content -Encoding utf8 "$env:RUNNER_TEMP/checkruntime.py"
             python "$env:RUNNER_TEMP/checkruntime.py"
             if ($LASTEXITCODE) { throw 'Runtime-unavailable acceptance failed' }
           } finally {
+            foreach($temp in $moved.Keys) { Move-Item -LiteralPath $temp -Destination $moved[$temp] }
             foreach($key in $versions.Keys) { Set-ItemProperty -LiteralPath $key -Name pv -Value $versions[$key] }
           }
