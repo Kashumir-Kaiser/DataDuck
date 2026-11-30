@@ -4,7 +4,7 @@ Turn local Excel workbooks and delimited files into a single interactive HTML da
 
 ## Run on Windows
 
-Double-click the desktop build of `dataduck.exe` to open the launcher. Choose one or more XLSX, CSV, or TSV files, set the dashboard name and folder, then select **Create dashboard**. **Open dashboard** opens the published HTML in your default browser. The launcher uses the installed [Evergreen WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/).
+Download the [Windows x64 desktop executable](https://github.com/Kashumir-Kaiser/DataDuck/releases/download/desktop-rc.1/dataduck.exe) and double-click it to open the launcher. Choose one or more XLSX, CSV, or TSV files, set the dashboard name and folder, then select **Create dashboard**. **Open dashboard** opens the published HTML in your default browser. The launcher uses the installed [Evergreen WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/).
 
 **Create Power BI project** uses the cleaned data from that dashboard, including when the input has since been moved. A dashboard named `Prices.html` defaults to `PricesBI/PricesBI.pbip`. Successful export, **New report**, and closing DataDuck release the session scratch. A failed export can be retried with a new project folder name.
 
@@ -124,9 +124,9 @@ For two header rows, use `header_rows = [4, 5]`. For a headerless source, use `h
 
 ## Resource limits and outcomes
 
-The Windows process installs a **1,000,000,000-byte committed-memory limit** before ingestion. DataDuck streams sparse rows and stores shared strings, committed segments, and sorted frequency runs on disk. The browser has its own memory use. The CLI prints peak scratch and process memory statistics at the end of a successful build. In the DataDuck prompt, each command releases its data buffers and scratch files when it finishes. The reported peak process memory covers the session so far.
+The Windows CLI installs a **1,000,000,000-byte process commit limit** before ingestion. The desktop launcher applies the same budget to its entire Windows job before creating its WebView2 environment. On the Windows 11 benchmark guest the effective limit was 999,997,440 bytes after page rounding. The launcher checks that the WebView2 processes belong to its job. DataDuck streams sparse rows and stores shared strings, committed segments, and sorted frequency runs on disk. Opening a published dashboard or Power BI project launches the external application outside the DataDuck job. The CLI prints peak scratch and process memory statistics at the end of a successful build. In the DataDuck prompt, each command releases its data buffers and scratch files when it finishes. The reported peak process memory covers the session so far.
 
-Scratch defaults to the system temporary directory with a 24 GiB quota and a 2 GiB free-space reserve. A compressed workbook can need several times its physical size. Use an SSD with enough room.
+CLI scratch defaults to the system temporary directory. The GUI keeps retained sessions in its application folder under local app data. Both use a 24 GiB scratch quota and a 2 GiB free-space reserve. A compressed workbook can need several times its physical size. Use an SSD with enough room.
 
 ```powershell
 .\dataduck.exe build .\downloads -o .\report.html --temp-dir D:\DataDuckTemp --temp-limit-gib 40
@@ -173,4 +173,13 @@ python scripts/windows-desktop/launcher.py --benchmark --exe .\dataduck.exe --ba
 
 The benchmark driver generates inputs, measures the release process, and validates report counts against the generated data. Remove `--small` for the full matrix. It covers one large CSV, many files, a large XLSX shared-string table, high compression, wide sparse sheets, and high and low cardinality. The Windows and Linux CI workflow builds the executable and runs the smoke matrix. A manual workflow input runs the full Windows matrix.
 
-Two Linux release runs illustrate the resource tradeoff. A 1.10 GB CSV with one million records used about 40 MiB peak resident memory and 1.15 GB scratch. A 1.098 GB XLSX with 258,672 distinct long labels used about 39 MiB peak resident memory and 3.04 GB scratch. The Windows executable was also exercised under Wine. Native Windows 11 timings and working-set measurements on a 4 GB machine remain unverified.
+Two Linux release runs illustrate the resource tradeoff. A 1.10 GB CSV with one million records used about 40 MiB peak resident memory and 1.15 GB scratch. A 1.098 GB XLSX with 258,672 distinct long labels used about 39 MiB peak resident memory and 3.04 GB scratch. The Windows desktop release candidate was benchmarked against the published v0.2.0 CLI on a Windows 11 Pro Hyper-V guest with 4 GiB fixed memory and two virtual CPUs. The table gives three-run medians. Startup ends when the file-picker button is available. HTML and project timings end when the output is published.
+
+| Input | Startup | v0.2.0 HTML | Desktop HTML | Deferred Power BI | HTML change |
+|---|---:|---:|---:|---:|---:|
+| 1.10 GB CSV | 1.88 s | 70.94 s | 55.38 s | 22.36 s | −21.93% |
+| 1.098 GB XLSX | 1.72 s | 27.08 s | 29.81 s | 10.14 s | +10.08% |
+| 128 CSV files | 1.86 s | 74.42 s | 55.23 s | 23.63 s | −25.79% |
+| Sparse sheet, 8,192 columns | 1.48 s | 0.27 s | 0.61 s | 1.50 s | +121.47% |
+
+The large CSV met the 10% HTML target. The XLSX exceeded the target by 0.023 s. Across the 12 runs the highest aggregate commit was 175,509,504 bytes. The recorded data includes simultaneous private working-set samples, peak scratch and the baseline CLI counters. [Download the full benchmark](https://github.com/Kashumir-Kaiser/DataDuck/releases/download/desktop-rc.1/windows11-4gb-benchmark.json)
