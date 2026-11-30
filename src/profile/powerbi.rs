@@ -20,12 +20,43 @@ pub fn export_value(cell: &Cell, kind: Type) -> Result<Cow<'_, str>> {
     if kind == Type::Text {
         return Ok(Cow::Borrowed(&cell.value));
     }
+    let raw = cell.value.as_str();
+    if kind == Type::Date
+        && matches!(cell.kind, Kind::Date | Kind::Auto)
+        && Temporal::iso_date(raw).is_some()
+    {
+        return Ok(Cow::Borrowed(raw));
+    }
+    if matches!(kind, Type::Decimal | Type::Integer)
+        && matches!(cell.kind, Kind::Auto | Kind::Number)
+        && is_plain_canonical_number(raw)
+    {
+        return Ok(Cow::Borrowed(raw));
+    }
     match classify(cell) {
         Value::Bool(b) => Ok(Cow::Borrowed(if b { "true" } else { "false" })),
         Value::Number(d, _) => Ok(Cow::Owned(d.label())),
         Value::Date(d) => Ok(Cow::Owned(d.label())),
         Value::Text => bail!("inference mismatch in column {}", cell.col + 1),
     }
+}
+
+/// Common decimal labels already match the public representation. Restrict this
+/// shortcut to magnitudes for which the formatter always uses plain notation.
+fn is_plain_canonical_number(raw: &str) -> bool {
+    let unsigned = raw.strip_prefix('-').unwrap_or(raw);
+    let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    if whole.is_empty()
+        || whole.len() > 15
+        || !whole.bytes().all(|b| b.is_ascii_digit())
+        || (whole.len() > 1 && whole.starts_with('0'))
+    {
+        return false;
+    }
+    if fraction.is_empty() {
+        return !unsigned.ends_with('.') && raw != "-0";
+    }
+    fraction.len() <= 6 && !fraction.ends_with('0') && fraction.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn canonical(s: &str) -> Result<Decimal> {

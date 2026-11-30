@@ -43,10 +43,11 @@ pub fn append(w: &mut impl Write, r: &Row) -> Result<()> {
     }
     Ok(())
 }
-pub fn replay(r: &mut impl BufRead, mut row: impl FnMut(Row) -> Result<()>) -> Result<()> {
+pub fn replay(r: &mut impl BufRead, mut visit: impl FnMut(&mut Row) -> Result<()>) -> Result<()> {
     let mut magic = [0; 6];
     r.read_exact(&mut magic)?;
     ensure!(magic == MAGIC, "invalid segment header");
+    let mut row = Row::default();
     while !r.fill_buf()?.is_empty() {
         let number = get(r)?;
         let line_start = get(r)?;
@@ -60,9 +61,14 @@ pub fn replay(r: &mut impl BufRead, mut row: impl FnMut(Row) -> Result<()>) -> R
             width <= MAX_COLS && count <= width,
             "invalid segment dimensions"
         );
-        let mut cells = Vec::with_capacity(count);
+        row.cells.resize_with(count, || Cell {
+            col: 0,
+            kind: Kind::Auto,
+            value: String::new(),
+        });
+        let mut capacity = 0;
         let mut size = 0;
-        for _ in 0..count {
+        for cell in &mut row.cells {
             let tag = get(r)?;
             let col = (tag >> 3) as usize;
             let len = usize::try_from(get(r)?)?;
@@ -80,22 +86,31 @@ pub fn replay(r: &mut impl BufRead, mut row: impl FnMut(Row) -> Result<()>) -> R
                 _ => bail!("invalid segment kind"),
             };
             size += len;
-            let mut v = vec![0; len];
-            r.read_exact(&mut v)?;
-            cells.push(Cell {
-                col,
-                kind,
-                value: String::from_utf8(v)?,
-            });
+            cell.col = col;
+            cell.kind = kind;
+            let available = r.fill_buf()?;
+            if available.len() >= len {
+                std::str::from_utf8(&available[..len])?.clone_into(&mut cell.value);
+                r.consume(len);
+            } else {
+                let mut bytes = std::mem::take(&mut cell.value).into_bytes();
+                bytes.resize(len, 0);
+                r.read_exact(&mut bytes)?;
+                cell.value = String::from_utf8(bytes)?;
+            }
+            capacity += cell.value.capacity();
         }
-        row(Row {
-            number,
-            line_start,
-            line_end,
-            width,
-            sparse: flags & 1 == 1,
-            cells,
-        })?;
+        row.number = number;
+        row.line_start = line_start;
+        row.line_end = line_end;
+        row.width = width;
+        row.sparse = flags & 1 == 1;
+        visit(&mut row)?;
+        // Values can be wide in different columns on successive rows. Keep
+        // reusable allocations within one row's existing memory budget.
+        if capacity > MAX_ROW {
+            row.cells.clear();
+        }
     }
     Ok(())
 }

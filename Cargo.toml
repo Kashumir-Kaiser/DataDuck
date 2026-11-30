@@ -24,7 +24,9 @@ sha2 = "0.10.9"
 tempfile = "3"
 toml = "0.8"
 walkdir = "2"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+# Use a statically linked Rust DEFLATE decoder for large worksheet XML parts.
+flate2 = { version = "1", default-features = false, features = ["zlib-rs", "runtime_detection"] }
+zip = { version = "2", default-features = false, features = ["flate2", "deflate-flate2"] }
 
 [target.'cfg(windows)'.dependencies]
 dataduck-desktop = { path = "desktop" }

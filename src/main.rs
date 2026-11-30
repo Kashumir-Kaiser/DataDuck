@@ -869,12 +869,12 @@ impl Part {
         let same = map.iter().copied().eq(0..map.len());
         segment::replay(
             &mut BufReader::with_capacity(256 << 10, self.rows.open()?),
-            |mut row| {
+            |row| {
                 resource::check_cancel()?;
                 if !same {
-                    remap(&mut row, &map);
+                    remap(row, &map);
                 }
-                visit(&row)
+                visit(row)
             },
         )
     }

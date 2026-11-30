@@ -183,12 +183,27 @@ struct Temporal {
     form: u8,
 }
 impl Temporal {
+    fn iso_date(s: &str) -> Option<NaiveDate> {
+        let bytes = s.as_bytes();
+        if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+            return None;
+        }
+        fn pair(digits: &[u8]) -> Option<u32> {
+            if !digits[0].is_ascii_digit() || !digits[1].is_ascii_digit() {
+                return None;
+            }
+            Some(u32::from((digits[0] - b'0') * 10 + digits[1] - b'0'))
+        }
+        let year = pair(&bytes[..2])? * 100 + pair(&bytes[2..4])?;
+        NaiveDate::from_ymd_opt(year as i32, pair(&bytes[5..7])?, pair(&bytes[8..])?)
+    }
     fn parse(s: &str) -> Option<Self> {
         if s.len() == 10 && s.as_bytes()[4] == b'-' && s.as_bytes()[7] == b'-' {
+            // Keep chrono's accepted noncanonical forms for existing inputs.
+            let date =
+                Self::iso_date(s).or_else(|| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())?;
             return Some(Self {
-                dt: NaiveDate::parse_from_str(s, "%Y-%m-%d")
-                    .ok()?
-                    .and_hms_opt(0, 0, 0)?,
+                dt: date.and_hms_opt(0, 0, 0)?,
                 form: 0,
             });
         }
@@ -1243,6 +1258,60 @@ mod tests {
             "{message}"
         );
         assert!(report(1, &[row(91, &[(0, &oversized, Kind::Text)])]).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn borrowed_labels_match_full_classification() -> Result<()> {
+        for (ty, values) in [
+            (
+                Type::Decimal,
+                &[
+                    "-0",
+                    "-0.0",
+                    "0",
+                    "+001",
+                    "1.",
+                    "0.000001",
+                    "0.0000001",
+                    "-123.45",
+                    ".75",
+                    "1.000",
+                    "111111111111111.01",
+                    "1234567890123456",
+                    "9.1e150",
+                ][..],
+            ),
+            (
+                Type::Date,
+                &[
+                    "2000-02-29",
+                    "1900-02-29",
+                    "2025-13-01",
+                    "0000-01-01",
+                    "9999-12-31",
+                    "1234- 8-12",
+                ][..],
+            ),
+        ] {
+            for raw in values {
+                let cell = Cell {
+                    col: 0,
+                    kind: Kind::Auto,
+                    value: (*raw).into(),
+                };
+                let expected = match classify(&cell) {
+                    Value::Number(n, _) => Some(n.label()),
+                    Value::Date(d) => Some(d.label()),
+                    _ => None,
+                };
+                assert_eq!(
+                    export_value(&cell, ty).ok().as_deref(),
+                    expected.as_deref(),
+                    "{raw}"
+                );
+            }
+        }
         Ok(())
     }
 
