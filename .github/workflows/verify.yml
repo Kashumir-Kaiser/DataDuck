@@ -1,7 +1,7 @@
 name: Validate the launcher while a Windows UNC lookup is pending
 on:
   push:
-    branches: [dataduck-slow-share-ci-20261202]
+    branches: [dataduck-slow-share-ci-final]
 permissions:
   actions: read
   contents: read
@@ -16,7 +16,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
-          $id = 46860479781
+          $id = 46993109730
           $end = (Get-Date).AddMinutes(40)
           do {
             $artifacts = (gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$id/artifacts" | ConvertFrom-Json).artifacts
@@ -28,7 +28,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: dataduck-windows-x64
-          run-id: 46860479781
+          run-id: 46993109730
           github-token: ${{ github.token }}
           path: bin
       - shell: powershell
