@@ -166,8 +166,8 @@ fn sorted_labels(mut files: Vec<Input>) -> Result<Vec<Input>> {
     Ok(files)
 }
 
-/// An Explorer selection spans multiple picks. Only paths in the new pick
-/// require filesystem access. Labels relative to a common root are finalized
+/// An Explorer selection spans multiple picks. Resolve new paths incrementally.
+/// Labels relative to a common root are finalized
 /// in memory when the caller requests the inputs for a build.
 #[cfg(any(windows, test))]
 #[derive(Default)]
@@ -244,9 +244,12 @@ impl SelectionManifest {
             let old = self.replace(&stale, None);
             undo.push((stale, old));
         }
-        // Match CLI discovery's choice of the smallest path among hard links.
-        if self.files.get(&id).is_some_and(|old| old.path <= path) {
-            return Ok(());
+        // A second name for the same file can be a hard link or a rename.
+        // Keep the smaller name only while it still identifies this file.
+        if let Some(old) = self.files.get(&id) {
+            if old.path == path || (old.path < path && file_id(&old.path).is_ok_and(|v| v == id)) {
+                return Ok(());
+            }
         }
         let old = self.replace(&id, Some(Input { path, label }));
         undo.push((id, old));
@@ -435,6 +438,26 @@ mod tests {
             .contains("48 MiB"));
         assert_eq!(selection.used, MANIFEST_BUDGET);
         assert_eq!(selection.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn adding_a_renamed_selection_uses_the_new_path() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        for replace_old in [false, true] {
+            let old = t.path().join(format!("a-{replace_old}.csv"));
+            let new = t.path().join(format!("z-{replace_old}.csv"));
+            fs::write(&old, "selected")?;
+            let mut selection = SelectionManifest::default();
+            selection.add(std::slice::from_ref(&old))?;
+            fs::rename(&old, &new)?;
+            if replace_old {
+                fs::write(&old, "different file")?;
+            }
+            selection.add(std::slice::from_ref(&new))?;
+            assert_eq!(selection.len(), 1);
+            assert_eq!(selection.inputs()?[0].path, new.canonicalize()?);
+        }
         Ok(())
     }
 
