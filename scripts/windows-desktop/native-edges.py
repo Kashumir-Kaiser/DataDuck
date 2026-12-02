@@ -1,0 +1,73 @@
+"""Exercise bounded selection and valid long generated names on the tested EXE."""
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+from launcher import Launcher
+
+
+def run(exe, dest):
+    a = dest / 'a'
+    b = dest / 'b'
+    a.mkdir()
+    b.mkdir()
+    indexed = []
+    for i in range(1000):
+        path = (a if i % 2 == 0 else b) / f'{i:03}.csv'
+        path.write_text(f'Make,Price\nTest,{i}\n')
+        indexed.append(path)
+    app = Launcher(exe)
+    try:
+        # Short absolute paths stay below Explorer's 260-character typed-name
+        # buffer. Every batch is accepted via a real combined-filter dialog.
+        for folder in (b, a):
+            files = sorted(folder.glob('*.csv'),reverse=True)
+            for start in range(0, len(files), 15):
+                picked = files[start:start+15]
+                app.pick(picked)
+        app.text('1,000 files selected').wait('visible',timeout=20)
+        expected_preview = '000.csv · 001.csv · 002.csv …'
+        app.text(expected_preview).wait('visible',timeout=10)
+        assert app.edit('Dashboard name').get_value() == '000 + 999 more.html'
+        elements = len(app.window.descendants())
+        assert elements < 75, f'Unexpected accessibility tree size: {elements}'
+        print(f'Explorer accumulated 1,000 unique files in 68 batches across two folders. Stable output name, three preview names, {elements} UIA elements.',flush=True)
+
+        stem = 'a'*237+'\U0001f986'+'b'*8
+        html = a/(stem+'.HTML')
+        app.enter('Dashboard name',html.name)
+        app.publish('Create dashboard',a,html,240)
+        app.button('Open dashboard').wait('visible enabled',timeout=20)
+        app.text('1,000 accepted rows').wait('visible')
+        expected = 'a'*237+'\U0001f986'+'BI'
+        project = app.edit('Power BI project folder').get_value()
+        assert project == expected, (len(project), len(expected))
+        model_component = project+'.SemanticModel'
+        assert len(model_component.encode('utf-16-le'))//2 == 255
+        pbip = a/project/(project+'.pbip')
+        app.publish('Create Power BI project',a,pbip,240)
+        app.button('Open project').wait('visible enabled',timeout=20)
+        assert pbip.is_file() and (a/project/model_component).is_dir()
+        print('Published long uppercase-HTML name and generated sibling project with a 255-UTF-16-unit SemanticModel folder, preserving the supplementary character; verified PBIP and semantic model.',flush=True)
+    except BaseException:
+        app.diagnostics()
+        raise
+    finally:
+        app.close(strict=sys.exc_info()[0] is None)
+
+
+def main():
+    exe = Path(sys.argv[1]).resolve()
+    with tempfile.TemporaryDirectory() as root:
+        # Limit the typed lengths passed into the native picker.
+        drive = next(letter+':' for letter in 'RQPYZ' if not Path(letter+':/').exists())
+        subprocess.run(['subst',drive,root],check=True)
+        try:
+            run(exe,Path(drive+'/'))
+        finally:
+            subprocess.run(['subst',drive,'/D'],check=True)
+
+
+if __name__ == '__main__':
+    main()
