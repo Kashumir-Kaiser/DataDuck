@@ -512,16 +512,12 @@ pub(crate) fn run(command: Command, mem: &resource::MemoryGuard) -> Result<bool>
 /// Create a fresh project exclusively from the published dashboard's private session.
 #[cfg(any(windows, test))]
 pub(crate) fn export_session(
-    session: &crate::dashboard::ReportSession,
+    report: &crate::dashboard::ReportSession,
     dest: &Path,
     progress: &dyn Fn(crate::dashboard::Phase),
 ) -> Result<PathBuf> {
     use crate::dashboard::Phase;
-    ensure!(
-        session.incompatibility.is_none(),
-        "{}",
-        session.incompatibility.as_deref().unwrap_or_default()
-    );
+    let session = report.project_data()?;
     progress(Phase::PlanningProject);
     let stage = Stage::open(dest, false, None)?;
     let (plans, chosen) = prepare(&session.groups, &ChartConfig::load(None)?, None)?;

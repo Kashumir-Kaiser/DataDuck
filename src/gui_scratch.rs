@@ -2,28 +2,23 @@
 use anyhow::{ensure, Result};
 use fs2::FileExt;
 use std::fs::{self, File, OpenOptions};
+use std::io;
 use std::path::Path;
 
-fn plain(path: &Path, directory: bool) -> bool {
-    let Ok(m) = fs::symlink_metadata(path) else {
-        return false;
-    };
+fn plain(path: &Path, directory: bool) -> io::Result<bool> {
+    let m = fs::symlink_metadata(path)?;
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         if m.file_attributes() & 0x400 != 0 {
-            return false;
+            return Ok(false);
         } // reparse point
     }
-    if directory {
-        m.is_dir()
-    } else {
-        m.is_file()
-    }
+    Ok(if directory { m.is_dir() } else { m.is_file() })
 }
 pub fn coordinate(root: &Path) -> Result<File> {
     fs::create_dir_all(root)?;
-    ensure!(plain(root, true), "invalid GUI scratch root");
+    ensure!(plain(root, true)?, "invalid GUI scratch root");
     let lock = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -35,40 +30,59 @@ pub fn coordinate(root: &Path) -> Result<File> {
 }
 #[cfg(any(windows, test))]
 pub fn recover(root: &Path) -> Result<()> {
+    recover_with(root, |path| fs::remove_file(path))
+}
+
+#[cfg(any(windows, test))]
+fn recover_with(root: &Path, remove_temp: impl Fn(&Path) -> io::Result<()>) -> Result<()> {
     let _index = coordinate(root)?;
     for entry in fs::read_dir(root)? {
-        let path = entry?.path();
-        let name = path.file_name().unwrap().to_string_lossy();
-        if !name.strip_prefix("dataduck-").is_some_and(random_suffix) || !plain(&path, true) {
-            continue;
-        }
-        let marker = path.join(".dataduck-run");
-        if !plain(&marker, false) {
-            continue;
-        }
-        let Ok(owner) = OpenOptions::new().read(true).write(true).open(&marker) else {
-            continue;
-        };
-        if FileExt::try_lock_exclusive(&owner).is_err() {
-            continue;
-        }
-        // ScratchFile uses tempfile's .tmpXXXXXX names. Never recursively remove
-        // directories, published outputs or unrecognized content.
-        for item in fs::read_dir(&path)? {
-            let child = item?.path();
-            let temp = child.file_name().unwrap().to_string_lossy();
-            if temp.strip_prefix(".tmp").is_some_and(random_suffix) && plain(&child, false) {
-                fs::remove_file(child)?;
-            }
-        }
-        drop(owner);
-        fs::remove_file(marker)?;
-        match fs::remove_dir(path) {
-            Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => (),
-            result => result?,
+        let entry = entry?;
+        let name = entry.file_name();
+        if name
+            .to_string_lossy()
+            .strip_prefix("dataduck-")
+            .is_some_and(random_suffix)
+        {
+            // A sharing or access error in one run is retried at a later startup.
+            let _ = clean_run(&entry.path(), &remove_temp);
         }
     }
     Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn clean_run(path: &Path, remove_temp: &impl Fn(&Path) -> io::Result<()>) -> io::Result<()> {
+    let marker = path.join(".dataduck-run");
+    if !plain(path, true)? || !plain(&marker, false)? {
+        return Ok(());
+    }
+    let owner = OpenOptions::new().read(true).write(true).open(&marker)?;
+    FileExt::try_lock_exclusive(&owner)?;
+
+    // Keep the owner marker until every recognized scratch file is gone. An
+    // inaccessible file must remain eligible for the next recovery attempt.
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name
+            .to_string_lossy()
+            .strip_prefix(".tmp")
+            .is_some_and(random_suffix)
+        {
+            let child = entry.path();
+            if plain(&child, false)? {
+                remove_temp(&child)?;
+            }
+        }
+    }
+    drop(owner);
+    fs::remove_file(marker)?;
+    // Unrecognized files, directories and published outputs stay in place.
+    match fs::remove_dir(path) {
+        Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(()),
+        result => result,
+    }
 }
 #[cfg(any(windows, test))]
 fn random_suffix(s: &str) -> bool {
@@ -93,6 +107,52 @@ mod tests {
         assert!(active.path().join(".dataduck-run").is_file());
         assert!(old.join("prices.html").is_file() && old.join("PricesBI").is_dir());
         assert!(!old.join(".tmp123456").exists());
+        Ok(())
+    }
+    fn abandoned(root: &Path, name: &str) -> io::Result<std::path::PathBuf> {
+        let dir = root.join(name);
+        fs::create_dir(&dir)?;
+        File::create(dir.join(".dataduck-run"))?;
+        File::create(dir.join(".tmp123456"))?;
+        Ok(dir)
+    }
+
+    #[test]
+    fn blocked_run_is_retried_while_others_are_recovered() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path();
+        let blocked = abandoned(root, "dataduck-Ab1234")?;
+        let other = abandoned(root, "dataduck-Zz4567")?;
+        let child = blocked.join(".tmp123456");
+        recover_with(root, |p| {
+            if p == child {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            fs::remove_file(p)
+        })?;
+        assert!(child.is_file() && blocked.join(".dataduck-run").is_file());
+        assert!(!other.exists());
+        recover(root)?;
+        assert!(!blocked.exists());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_sharing_violation_preserves_run_until_handle_closes() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let t = tempfile::tempdir()?;
+        let blocked = abandoned(t.path(), "dataduck-Ab1234")?;
+        let other = abandoned(t.path(), "dataduck-Zz4567")?;
+        let child = blocked.join(".tmp123456");
+        // Allow reads but deny the FILE_SHARE_DELETE required for removal.
+        let handle = OpenOptions::new().read(true).share_mode(1).open(&child)?;
+        recover(t.path())?;
+        assert!(blocked.join(".dataduck-run").is_file() && child.is_file());
+        assert!(!other.exists());
+        drop(handle);
+        recover(t.path())?;
+        assert!(!blocked.exists());
         Ok(())
     }
 }

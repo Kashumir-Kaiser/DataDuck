@@ -56,7 +56,7 @@ function drawResult(result) {
   el('export').hidden = Boolean(result.project);
   el('projectReady').hidden = !result.project;
   el('projectTitle').textContent = result.project_name + '.pbip';
-  el('release').textContent = result.project ? 'Temporary data released.' : 'New report releases temporary data.';
+  el('release').textContent = (result.project || result.unavailable) ? 'Temporary data released.' : 'New report releases temporary data.';
   el('report').focus();
 }
 

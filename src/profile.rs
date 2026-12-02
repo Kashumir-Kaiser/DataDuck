@@ -565,7 +565,6 @@ impl Profiler {
                 continue;
             }
             if self.powerbi
-                && self.incompatibility.is_none()
                 && c.value.len() > 32_000
                 && c.value.encode_utf16().take(32_001).count() > 32_000
             {
@@ -576,6 +575,7 @@ impl Profiler {
                     row.number,
                     self.headers[c.col]
                 );
+                self.powerbi = false;
                 self.incompatibility = Some(format!(
                     "{} row {}, field {:?} (column {}): {reason}",
                     clipped(source, 512),

@@ -5,6 +5,8 @@ Windows machine. Each pass starts a new GUI from a directory containing only
 the executable. Windows UI Automation drives the visible launcher controls.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+from contextlib import contextmanager
 import ctypes
 import json
 import mmap
@@ -22,6 +24,9 @@ import time
 from ctypes import wintypes
 
 import psutil
+import win32con
+import win32event
+import win32file
 from pywinauto import Desktop
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -36,16 +41,63 @@ class MemoryCounters(ctypes.Structure):
             'private_commit', 'private_ws')] + [('shared_commit', ctypes.c_uint64)]
 
 
-def wait_published(path, app, timeout):
-    # Poll just the output entry. Repeated accessibility-tree traversals while
-    # profiling make WebView2 do unrelated work on the measured VM.
-    deadline = time.monotonic() + timeout
-    while not path.exists():
-        if app.process.poll() is not None:
-            raise RuntimeError(f'Launcher exited before publishing {path.name}')
-        if time.monotonic() >= deadline:
-            raise TimeoutError(f'Publication deadline expired for {path.name}')
-        time.sleep(.1)
+@contextmanager
+def publication_timer(directory, target):
+    """Time a file or complete project atomically published into directory."""
+    if target.exists():
+        raise FileExistsError(target)
+    stop = win32event.CreateEvent(None, True, False, None)
+    filters = win32con.FILE_NOTIFY_CHANGE_FILE_NAME | win32con.FILE_NOTIFY_CHANGE_DIR_NAME
+    change = win32file.FindFirstChangeNotification(str(directory), False, filters)
+    ready = threading.Event()
+
+    def observe():
+        ready.set()
+        while win32event.WaitForMultipleObjects((stop, change), False, win32event.INFINITE) == win32event.WAIT_OBJECT_0 + 1:
+            # Rearm before checking so publication during an unrelated rename cannot be lost.
+            win32file.FindNextChangeNotification(change)
+            if target.is_file():
+                return time.perf_counter()
+
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            published = pool.submit(observe)
+            ready.wait()
+
+            def elapsed(process, timeout):
+                # Liveness checks do not determine the measured timestamp. The
+                # observer timestamps publication even if UI Automation is still returning.
+                while True:
+                    remaining = start + timeout - time.perf_counter()
+                    try:
+                        return published.result(timeout=max(0, min(1, remaining))) - start
+                    except FutureTimeout:
+                        if process.poll() is not None and not target.is_file():
+                            raise RuntimeError(f'Process exited before publishing {target}') from None
+                        if remaining <= 0:
+                            raise TimeoutError(f'Publication deadline expired for {target}') from None
+
+            try:
+                start = time.perf_counter()
+                yield elapsed
+            finally:
+                win32event.SetEvent(stop)
+    finally:
+        win32file.FindCloseChangeNotification(change)
+
+
+def baseline_html_time(command, target):
+    with publication_timer(target.parent, target) as elapsed:
+        process = subprocess.Popen(command)
+        try:
+            seconds = elapsed(process, 3*60*60)
+            if process.wait(timeout=60):
+                raise subprocess.CalledProcessError(process.returncode, command)
+            return seconds
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
 
 
 class Job:
@@ -165,9 +217,16 @@ class Launcher:
         return self.window.child_window(control_type='Button', title_re='^'+re.escape(label))
 
     def click(self, label):
-        control = self.button(label)
-        control.wait('visible enabled', timeout=15)
+        control = self.button(label).wait('visible enabled', timeout=15)
         control.invoke()
+
+    def publish(self, label, directory, target, timeout):
+        # Resolve the COM pattern before timing. The wrapper's invoke() also
+        # queries the accessible name and type for its action log.
+        invoke = self.button(label).wait('visible enabled', timeout=15).iface_invoke.Invoke
+        with publication_timer(directory, target) as elapsed:
+            invoke()
+            return elapsed(self.process, timeout)
 
     def edit(self, label):
         ident = 'name' if label=='Dashboard name' else 'projectName'
@@ -280,10 +339,8 @@ def gui_run(exe, inputs, expected, case, move_input=False, desktop_fixture=None)
             app.pick(files[start_at:start_at+3])
         app.enter('Dashboard name','Prices')
         html = inputs/'Prices.html'
-        start = time.perf_counter()
-        app.click('Create dashboard')
-        wait_published(html, app, 3*60*60 if case else 45)
-        html_time = time.perf_counter()-start
+        timeout = 3*60*60 if case else 45
+        html_time = app.publish('Create dashboard', inputs, html, timeout)
         app.button('Open dashboard').wait('visible enabled',timeout=45)
         app.text(f'{expected:,} accepted rows').wait('visible')
         assert html.is_file()
@@ -298,12 +355,10 @@ def gui_run(exe, inputs, expected, case, move_input=False, desktop_fixture=None)
             (inputs/'PricesBI').rmdir()
         project_name = 'PriceSmoke' if desktop_fixture else 'PricesBI'
         app.enter('Power BI project folder', project_name)
-        start = time.perf_counter()
-        app.click('Create Power BI project')
-        wait_published(inputs/project_name/(project_name+'.pbip'), app, 3*60*60 if case else 45)
-        project_time = time.perf_counter()-start
+        project = inputs/project_name/(project_name+'.pbip')
+        project_time = app.publish('Create Power BI project', inputs, project, timeout)
         app.button('Open project').wait('visible enabled',timeout=45)
-        assert (inputs/project_name/(project_name+'.pbip')).is_file()
+        assert project.is_file()
         app.click('New report')
         app.button('Choose files').wait('visible enabled')
         metrics = job.finish()
@@ -374,9 +429,8 @@ def main():
                                 shutil.rmtree(inputs/'PricesBI')
                             else:
                                 html = root/'baseline.html'
-                                start = time.perf_counter()
-                                subprocess.run([args.baseline.resolve(),'build',inputs,'-o',html],check=True)
-                                row['baseline_html_seconds'] = time.perf_counter()-start
+                                command = [args.baseline.resolve(),'build',inputs,'-o',html]
+                                row['baseline_html_seconds'] = baseline_html_time(command, html)
                                 html.unlink()
                         results['runs'].append(row)
                         records.append(row)
