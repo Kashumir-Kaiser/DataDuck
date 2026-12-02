@@ -2,7 +2,7 @@ mod memory;
 mod native;
 
 use crate::dashboard::{self, Phase, ReportSession};
-use crate::discovery::{discover, Input};
+use crate::discovery::SelectionManifest;
 use crate::{gui_scratch, naming, powerbi, resource};
 use anyhow::{ensure, Context, Result};
 use serde::Serialize;
@@ -38,7 +38,8 @@ struct Published {
 #[derive(Default)]
 struct Session {
     mode: Mode,
-    files: Vec<Input>,
+    files: Arc<Mutex<SelectionManifest>>,
+    summary: Selection,
     folder: Option<PathBuf>,
     html: Option<PathBuf>,
     result: Option<Published>,
@@ -49,37 +50,55 @@ struct Launcher {
     session: Mutex<Session>,
     scratch: PathBuf,
 }
-#[derive(Serialize)]
+#[derive(Clone, Default, Serialize)]
 struct Selection {
     count: usize,
     preview: Vec<String>,
     automatic: String,
-    folder: String,
+    #[serde(serialize_with = "serialize_folder")]
+    folder: PathBuf,
 }
-impl Session {
-    fn selection(&self) -> Result<Selection> {
-        let (automatic, folder) = if self.files.is_empty() {
-            (String::new(), PathBuf::new())
-        } else {
-            naming::defaults(&self.files)?
+
+fn serialize_folder<S: serde::Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&display_path(path))
+}
+
+impl Selection {
+    fn from_manifest(files: &SelectionManifest) -> Self {
+        let Some(first) = files.first_files().next() else {
+            return Self::default();
         };
-        Ok(Selection {
-            count: self.files.len(),
-            preview: naming::preview(&self.files),
-            automatic,
-            folder: display_path(self.folder.as_ref().unwrap_or(&folder)),
-        })
+        Self {
+            count: files.len(),
+            preview: files
+                .first_files()
+                .take(3)
+                .map(|f| crate::basename(&f.path))
+                .collect(),
+            automatic: naming::default_html(&first.path, files.len()),
+            folder: crate::parent(&first.path).to_owned(),
+        }
     }
+}
+
+impl Session {
+    fn selection(&self) -> Selection {
+        let mut summary = self.summary.clone();
+        if let Some(folder) = &self.folder {
+            summary.folder.clone_from(folder);
+        }
+        summary
+    }
+
+    // Only inspect cached Rust state under this lock, including for a UNC destination.
     fn destination(&self, entered: &str) -> Result<PathBuf> {
         ensure!(
             matches!(self.mode, Mode::Selection),
             "Finish the current operation first."
         );
-        let (automatic, folder) = naming::defaults(&self.files)?;
-        naming::available(
-            self.folder.as_deref().unwrap_or(&folder),
-            &naming::html_name(entered, &automatic)?,
-        )
+        ensure!(self.summary.count > 0, "Choose at least one input file.");
+        let folder = self.folder.as_ref().unwrap_or(&self.summary.folder);
+        Ok(folder.join(naming::html_name(entered, &self.summary.automatic)?))
     }
 }
 fn display_path(path: &Path) -> String {
@@ -94,19 +113,14 @@ fn display_path(path: &Path) -> String {
 async fn choose(app: AppHandle, window: WebviewWindow, folder: bool) -> Reply<Selection> {
     let owner = window.hwnd().map_err(error)?.0 as isize;
     let launcher = app.state::<Launcher>();
-    let old = {
+    let files = {
         let mut session = launcher.session.lock().unwrap();
         if !matches!(session.mode, Mode::Selection) {
             return Err("Finish the current operation first.".into());
         }
         session.mode = Mode::Picking;
-        session
-            .files
-            .iter()
-            .map(|f| f.path.clone())
-            .collect::<Vec<_>>()
+        Arc::clone(&session.files)
     };
-    let scratch = launcher.scratch.clone();
     let picked = tauri::async_runtime::spawn_blocking(move || -> Result<_> {
         let picked = native::choose(owner, folder)?;
         if picked.is_empty() {
@@ -115,25 +129,21 @@ async fn choose(app: AppHandle, window: WebviewWindow, folder: bool) -> Reply<Se
         if folder {
             return Ok((None, picked.into_iter().next()));
         }
-        let mut paths = old;
-        paths.extend(picked);
-        ensure!(
-            paths.iter().all(|p| p.is_file()),
-            "An input file is no longer available."
-        );
-        Ok((Some(discover(&paths, false, &scratch)?), None))
+        let mut manifest = files.lock().unwrap();
+        manifest.add(&picked)?;
+        Ok((Some(Selection::from_manifest(&manifest)), None))
     })
     .await;
     let mut session = launcher.session.lock().unwrap();
     session.mode = Mode::Selection;
-    let (files, folder) = picked.map_err(error)?.map_err(error)?;
-    if let Some(files) = files {
-        session.files = files;
+    let (summary, folder) = picked.map_err(error)?.map_err(error)?;
+    if let Some(summary) = summary {
+        session.summary = summary;
     }
     if let Some(folder) = folder {
         session.folder = Some(folder);
     }
-    session.selection().map_err(error)
+    Ok(session.selection())
 }
 #[tauri::command]
 async fn reset(app: AppHandle) -> Reply<Selection> {
@@ -143,20 +153,25 @@ async fn reset(app: AppHandle) -> Reply<Selection> {
         if !matches!(s.mode, Mode::Selection | Mode::Ready(_) | Mode::Complete) {
             return Err("Finish the current operation first.".into());
         }
-        *s = Session::default();
-        s.selection().map_err(error)
+        let old = std::mem::take(&mut *s);
+        drop(s);
+        drop(old);
+        Ok(Selection::default())
     })
     .await
     .map_err(error)?
 }
 #[tauri::command]
 async fn validate(launcher: State<'_, Launcher>, name: String) -> Reply<()> {
-    launcher
+    let dest = launcher
         .session
         .lock()
         .unwrap()
         .destination(&name)
-        .map(|_| ())
+        .map_err(error)?;
+    tauri::async_runtime::spawn_blocking(move || naming::check_available(&dest))
+        .await
+        .map_err(error)?
         .map_err(error)
 }
 fn progress(app: &AppHandle, phase: Phase) {
@@ -181,12 +196,14 @@ async fn create(app: AppHandle, name: String) -> Reply<Published> {
         let path = s.destination(&name).map_err(error)?;
         s.mode = Mode::BuildingHtml;
         resource::CANCELLED.store(false, Ordering::Relaxed);
-        (s.files.clone(), path)
+        (Arc::clone(&s.files), path)
     };
     let worker_app = app.clone();
     let root = launcher.scratch.clone();
     let outcome = tauri::async_runtime::spawn_blocking(move || {
-        dashboard::create(files, path, &root, &|p| progress(&worker_app, p))
+        naming::check_available(&path)?;
+        let inputs = files.lock().unwrap().inputs()?;
+        dashboard::create(inputs, path, &root, &|p| progress(&worker_app, p))
     })
     .await
     .map_err(error)
@@ -203,15 +220,16 @@ async fn create(app: AppHandle, name: String) -> Reply<Published> {
     let report = outcome?;
     let result = Published {
         name: crate::basename(&report.html),
-        rows: report.sources.rows,
-        skipped: report.sources.skipped,
-        unavailable: report.incompatibility.as_deref().map(error),
-        project_name: format!("{}BI", report.html.file_stem().unwrap().to_string_lossy()),
+        rows: report.rows,
+        skipped: report.skipped,
+        unavailable: report.incompatibility().map(error),
+        project_name: naming::default_project(&report.html),
         project: None,
     };
     s.html = Some(report.html.clone());
     s.result = Some(result.clone());
-    s.files.clear();
+    s.files = Default::default();
+    s.summary = Selection::default();
     s.mode = Mode::Ready(Arc::new(report));
     Ok(result)
 }
@@ -223,13 +241,13 @@ async fn project(app: AppHandle, name: String) -> Reply<Published> {
         let Mode::Ready(report) = &s.mode else {
             return Err("Create a dashboard first.".into());
         };
-        if let Some(reason) = &report.incompatibility {
+        if let Some(reason) = report.incompatibility() {
             return Err(error(reason));
         }
-        if !naming::valid_component(&name, ".SemanticModel".len()) {
+        if !naming::valid_project_name(&name) {
             return Err("Enter a valid Windows project folder name.".into());
         }
-        let dest = naming::available(crate::parent(&report.html), &name).map_err(error)?;
+        let dest = crate::parent(&report.html).join(&name);
         let report = Arc::clone(report);
         s.mode = Mode::BuildingProject;
         resource::CANCELLED.store(false, Ordering::Relaxed);
@@ -238,6 +256,7 @@ async fn project(app: AppHandle, name: String) -> Reply<Published> {
     let worker_app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            naming::check_available(&dest)?;
             powerbi::export_session(&report, &dest, &|p| progress(&worker_app, p))
         }))
         .map_err(|_| anyhow::anyhow!("Power BI export was interrupted."))

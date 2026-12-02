@@ -19,11 +19,30 @@ pub(crate) enum Phase {
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub(crate) struct ReportSession {
     pub html: PathBuf,
+    pub rows: u64,
+    pub skipped: usize,
+    export: std::result::Result<ProjectData, String>,
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) struct ProjectData {
     pub sources: manifest::Catalog,
     pub groups: Vec<Group>,
     pub summaries: Vec<profile::Profile>,
     pub scratch: Scratch,
-    pub incompatibility: Option<String>,
+}
+
+#[cfg(any(windows, test))]
+impl ReportSession {
+    pub fn incompatibility(&self) -> Option<&str> {
+        self.export.as_ref().err().map(String::as_str)
+    }
+
+    pub fn project_data(&self) -> Result<&ProjectData> {
+        self.export
+            .as_ref()
+            .map_err(|reason| anyhow::anyhow!("{reason}"))
+    }
 }
 
 struct BuildResult {
@@ -161,7 +180,7 @@ fn render(
         }
         let inf = g.inference(headers.len(), None)?;
         let mut profiler = Profiler::new(&headers, inf, &s)?;
-        if retain {
+        if retain && incompatibility.is_none() {
             profiler.defer_powerbi();
         }
         let mut csv = if let Some(d) = &clean {
@@ -181,12 +200,19 @@ fn render(
         for mut part in std::mem::take(&mut g.parts) {
             part.replay(None, |r| {
                 profiler.observe(r, &part.source)?;
+                if let Some(reason) = profiler.incompatibility.take() {
+                    incompatibility = Some(reason);
+                    // Finished groups and earlier parts of this group now serve no export.
+                    retained.clear();
+                    summaries.clear();
+                    g.parts.clear();
+                }
                 if let Some(w) = &mut csv {
                     write_csv(w, r)?;
                 }
                 Ok(())
             })?;
-            if retain {
+            if retain && incompatibility.is_none() {
                 // Only the column order is needed on the next replay.
                 let (map, _): (Vec<usize>, serde::de::IgnoredAny) =
                     serde_json::from_reader(BufReader::new(part.hints.open()?))?;
@@ -197,9 +223,6 @@ fn render(
         if let Some(mut w) = csv {
             w.flush()?;
             w.get_ref().inner.sync_all()?;
-        }
-        if incompatibility.is_none() {
-            incompatibility = profiler.incompatibility.take();
         }
         let mut p = profiler.finish()?;
         let mut file = BufWriter::with_capacity(128 << 10, s.create()?);
@@ -214,7 +237,7 @@ fn render(
             profile: file.path().into(),
         });
         profiles.push(file);
-        if retain {
+        if retain && incompatibility.is_none() {
             p.sample = Vec::new();
             retained.push(g);
             summaries.push(p);
@@ -263,11 +286,17 @@ fn render(
         partial,
         session: retain.then(|| ReportSession {
             html: paths.html,
-            sources: data.sources,
-            groups: retained,
-            summaries,
-            scratch: s,
-            incompatibility,
+            rows: data.sources.rows,
+            skipped: data.sources.skipped,
+            export: match incompatibility {
+                Some(reason) => Err(reason),
+                None => Ok(ProjectData {
+                    sources: data.sources,
+                    groups: retained,
+                    summaries,
+                    scratch: s,
+                }),
+            },
         }),
     })
 }
@@ -308,8 +337,8 @@ mod tests {
             &root,
             &|_| {},
         )?;
-        assert_eq!(report.sources.rows, 3);
-        assert_eq!(report.sources.skipped, 1);
+        assert_eq!(report.rows, 3);
+        assert_eq!(report.skipped, 1);
         assert_eq!(fs::read(&report.html)?, fs::read(&reference)?);
         for p in &inputs {
             fs::rename(p, p.with_extension("moved"))?;
@@ -336,28 +365,71 @@ mod tests {
                 }
             }
         }
-        let run_dir = report.scratch.path().to_owned();
+        let run_dir = report.project_data()?.scratch.path().to_owned();
         drop(report);
         assert!(!run_dir.exists());
         Ok(())
     }
 
     #[test]
-    fn incompatible_text_finishes_dashboard() -> Result<()> {
+    fn incompatible_text_releases_export_data_and_finishes_dashboard() -> Result<()> {
         let t = tempfile::tempdir()?;
+        let first = t.path().join("first.csv");
         let src = t.path().join("text.csv");
+        let last = t.path().join("z.csv");
+        let marker = "retained-row-segment/".repeat(1000);
+        fs::write(&first, format!("Product,Cost\n{marker},8\n"))?;
         fs::write(&src, format!("Text,Value\n{},1\n", "🦆".repeat(16_001)))?;
+        fs::write(&last, format!("Owner,Count\n{},2\n", "x".repeat(32_001)))?;
         let root = t.path().join("sessions");
-        let report = create(
-            input_files(&[src], &root)?,
+        let scratch = Scratch::new(Some(&root), 1 << 24)?;
+        let run = scratch.path().to_owned();
+        let original_parts = std::cell::RefCell::new(Vec::new());
+        let report = create_with_scratch(
+            input_files(&[first, src, last], &root)?,
             t.path().join("text.html"),
-            &root,
-            &|_| {},
+            scratch,
+            &|phase| match phase {
+                Phase::Profiling(1, 3) => {
+                    for entry in fs::read_dir(&run).unwrap() {
+                        let entry = entry.unwrap();
+                        if !entry.file_name().to_string_lossy().starts_with(".tmp") {
+                            continue;
+                        }
+                        let path = entry.path();
+                        if fs::read(&path)
+                            .unwrap()
+                            .windows(marker.len())
+                            .any(|w| w == marker.as_bytes())
+                        {
+                            original_parts.borrow_mut().push(path);
+                        }
+                    }
+                    assert!(!original_parts.borrow().is_empty());
+                }
+                Phase::Profiling(2, 3) => {
+                    assert!(original_parts.borrow().iter().all(|p| p.exists()))
+                }
+                Phase::Profiling(3, 3) => {
+                    assert!(original_parts.borrow().iter().all(|p| !p.exists()))
+                }
+                _ => (),
+            },
         )?;
         assert!(report.html.is_file());
-        let reason = report.incompatibility.as_ref().unwrap();
+        assert_eq!((report.rows, report.skipped), (3, 0));
+        assert!(!original_parts.borrow().is_empty());
+        assert!(!run.exists());
+        let reason = report.incompatibility().unwrap();
         assert!(reason.contains("text.csv row 2") && reason.contains("Text"));
-        assert!(powerbi::export_session(&report, &t.path().join("TextBI"), &|_| {}).is_err());
+        let project = t.path().join("TextBI");
+        assert_eq!(
+            powerbi::export_session(&report, &project, &|_| {})
+                .unwrap_err()
+                .to_string(),
+            reason
+        );
+        assert!(!project.exists());
         Ok(())
     }
 
@@ -423,7 +495,7 @@ mod tests {
         assert!(powerbi::export_session(&report, &dest, &stop).is_err());
         assert!(!dest.exists());
         assert_eq!(fs::read(html)?, bytes);
-        assert!(report.scratch.path().exists());
+        assert!(report.project_data()?.scratch.path().exists());
         resource::CANCELLED.store(false, Ordering::Relaxed);
         assert!(powerbi::export_session(&report, &dest, &|_| {})?.is_file());
         Ok(())
@@ -448,9 +520,10 @@ mod tests {
             &root,
             &|_| {},
         )?;
-        assert_eq!((report.sources.rows, report.sources.skipped), (5500, 2));
+        assert_eq!((report.rows, report.skipped), (5500, 2));
+        let data = report.project_data()?;
         let mut missing = None;
-        for profile in &report.summaries {
+        for profile in &data.summaries {
             profile.columns.try_for_each(|_, c| {
                 if c.name
                     .replace(['_', ' '], "")
@@ -462,7 +535,7 @@ mod tests {
             })?;
         }
         assert_eq!(missing, Some(844));
-        report.sources.try_for_each(|s| {
+        data.sources.try_for_each(|s| {
             if s.status == "skipped" {
                 println!("Skipped worksheet {:?}: {}", s.sheet, s.message);
             }

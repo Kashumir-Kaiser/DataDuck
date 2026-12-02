@@ -1,5 +1,6 @@
 //! Stage a new Power BI project or one immutable data snapshot on its destination volume.
 use super::{facts, render, Contract};
+use crate::naming::valid_project_name;
 use crate::resource::{check_cancel, FREE_RESERVE};
 use anyhow::{bail, ensure, Context, Result};
 use sha2::{Digest, Sha256};
@@ -78,10 +79,6 @@ fn hash_copy(mut source: impl Read, mut dest: impl Write) -> Result<String> {
         dest.write_all(&buffer[..n])?;
     }
     Ok(format!("{:x}", digest.finalize()))
-}
-
-fn valid_project_name(name: &str) -> bool {
-    crate::naming::valid_component(name, ".SemanticModel".len())
 }
 
 fn unoccupied(path: &Path) -> Result<()> {

@@ -1,10 +1,8 @@
 //! Single Windows path components, including when tested on another platform.
 #[cfg(any(windows, test))]
-use crate::discovery::Input;
-#[cfg(any(windows, test))]
 use anyhow::{ensure, Context, Result};
 #[cfg(any(windows, test))]
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub fn valid_component(name: &str, suffix_units: usize) -> bool {
     let stem = name
@@ -53,51 +51,45 @@ pub fn html_name(entered: &str, automatic: &str) -> Result<String> {
 }
 
 #[cfg(any(windows, test))]
-pub fn defaults(files: &[Input]) -> Result<(String, PathBuf)> {
-    let first = files
-        .iter()
-        .min_by(|a, b| {
-            a.path
-                .file_name()
-                .cmp(&b.path.file_name())
-                .then(a.path.cmp(&b.path))
-        })
-        .context("Choose at least one input file.")?;
-    let ending = if files.len() == 1 {
-        ".html".to_owned()
-    } else {
-        format!(" + {} more.html", files.len() - 1)
-    };
-    let stem = first.path.file_stem().unwrap_or_default().to_string_lossy();
-    let mut available = 255 - ending.len();
-    let stem: String = stem
-        .chars()
-        .take_while(|c| {
-            if c.len_utf16() > available {
-                return false;
-            }
-            available -= c.len_utf16();
-            true
-        })
-        .collect();
-    Ok((format!("{stem}{ending}"), crate::parent(&first.path).into()))
-}
-
-#[cfg(windows)]
-pub fn preview(files: &[Input]) -> Vec<String> {
-    files
-        .iter()
-        .take(3)
-        .map(|f| crate::basename(&f.path))
-        .collect()
+fn prefix_utf16(value: &str, mut units: usize) -> &str {
+    for (offset, ch) in value.char_indices() {
+        if ch.len_utf16() > units {
+            return &value[..offset];
+        }
+        units -= ch.len_utf16();
+    }
+    value
 }
 
 #[cfg(any(windows, test))]
-pub fn available(folder: &Path, name: &str) -> Result<PathBuf> {
-    let dest = folder.join(name);
-    match std::fs::symlink_metadata(&dest) {
+pub fn default_html(first: &Path, count: usize) -> String {
+    let ending = if count == 1 {
+        ".html".to_owned()
+    } else {
+        format!(" + {} more.html", count - 1)
+    };
+    let stem = first.file_stem().unwrap_or_default().to_string_lossy();
+    format!("{}{ending}", prefix_utf16(&stem, 255 - ending.len()))
+}
+
+const MODEL_SUFFIX: &str = ".SemanticModel";
+
+pub fn valid_project_name(name: &str) -> bool {
+    valid_component(name, MODEL_SUFFIX.len())
+}
+
+#[cfg(any(windows, test))]
+pub fn default_project(html: &Path) -> String {
+    let stem = html.file_stem().unwrap_or_default().to_string_lossy();
+    let stem = prefix_utf16(&stem, 255 - MODEL_SUFFIX.len() - "BI".len());
+    format!("{stem}BI")
+}
+
+#[cfg(any(windows, test))]
+pub fn check_available(dest: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(dest) {
         Ok(_) => anyhow::bail!("This name already exists. Choose another name."),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(dest),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e).context("Cannot check the output folder"),
     }
 }
@@ -107,21 +99,12 @@ mod tests {
     use super::*;
     #[test]
     fn stable_names_and_windows_components() -> Result<()> {
-        let mut inputs: Vec<_> = ["z/Jan.csv", "a/Jan.csv", "a/Mar.tsv"]
-            .iter()
-            .map(|p| Input {
-                path: p.into(),
-                label: String::new(),
-            })
-            .collect();
         let folder = tempfile::tempdir()?;
-        let fresh = available(folder.path(), "hello.html")?;
+        let fresh = folder.path().join("hello.html");
+        check_available(&fresh)?;
         std::fs::write(&fresh, "existing dashboard")?;
-        assert!(available(folder.path(), "hello.html").is_err());
-        let expected = ("Jan + 2 more.html".to_owned(), PathBuf::from("a"));
-        assert_eq!(defaults(&inputs)?, expected);
-        inputs.reverse();
-        assert_eq!(defaults(&inputs)?, expected);
+        assert!(check_available(&fresh).is_err());
+        assert_eq!(default_html(Path::new("a/Jan.csv"), 3), "Jan + 2 more.html");
         assert_eq!(html_name("giá.2025.HTML", "")?, "giá.2025.HTML");
         assert_eq!(html_name("price.v2", "")?, "price.v2.html");
         assert_eq!(html_name("", "auto.html")?, "auto.html");
@@ -139,19 +122,30 @@ mod tests {
         ] {
             assert!(html_name(bad, "").is_err(), "{bad}");
         }
-        let path = PathBuf::from(format!("{}.xlsx", "🦆".repeat(124)));
-        let inputs = vec![
-            Input {
-                path: path.clone(),
-                label: String::new(),
-            },
-            Input {
-                path,
-                label: String::new(),
-            },
-        ];
-        let name = defaults(&inputs)?.0;
+        let path = format!("{}.xlsx", "🦆".repeat(124));
+        let name = default_html(Path::new(&path), 2);
         assert!(name.ends_with(" + 1 more.html") && name.encode_utf16().count() <= 255);
         Ok(())
+    }
+    #[test]
+    fn generated_project_name_fits_longest_component() {
+        for (stem, expected) in [
+            ("Prices.v2".to_string(), "Prices.v2BI".to_string()),
+            ("a".repeat(240), format!("{}BI", "a".repeat(239))),
+            (
+                format!("{}🦆", "a".repeat(237)),
+                format!("{}🦆BI", "a".repeat(237)),
+            ),
+            (
+                format!("{}🦆", "a".repeat(238)),
+                format!("{}BI", "a".repeat(238)),
+            ),
+        ] {
+            let html = format!("{stem}.HTML");
+            let project = default_project(Path::new(&html));
+            assert_eq!(project, expected);
+            assert!(valid_project_name(&project));
+        }
+        assert!(!valid_project_name(&"a".repeat(242)));
     }
 }

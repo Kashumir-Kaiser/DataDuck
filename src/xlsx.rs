@@ -8,6 +8,7 @@ use anyhow::{bail, ensure, Context, Result};
 use chrono::{NaiveDate, TimeDelta};
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -448,9 +449,9 @@ fn append_text(buf: &mut String, text: &str) -> Result<()> {
 
 // ECMA-376 ST_Xstring quoting, including the escaped underscore in
 // "_x005F_x0041_" and surrogate pairs produced by some exporters.
-fn excel_string(raw: &str) -> Result<String> {
+fn excel_string(raw: &str) -> Result<Cow<'_, str>> {
     if !raw.contains("_x") {
-        return Ok(raw.to_owned());
+        return Ok(Cow::Borrowed(raw));
     }
     let parse = |s: &str| -> Option<u16> {
         let b = s.as_bytes();
@@ -463,30 +464,32 @@ fn excel_string(raw: &str) -> Result<String> {
         }
         u16::from_str_radix(&s[2..6], 16).ok()
     };
-    let mut result = String::with_capacity(raw.len());
-    let mut s = raw;
-    while let Some(i) = s.find("_x") {
-        result.push_str(&s[..i]);
-        s = &s[i..];
-        if let Some(first) = parse(s) {
-            s = &s[7..];
-            let n = if (0xd800..=0xdbff).contains(&first) {
-                let second = parse(s)
-                    .filter(|c| (0xdc00..=0xdfff).contains(c))
-                    .context("unpaired Excel Unicode escape")?;
-                s = &s[7..];
-                0x10000 + ((u32::from(first) - 0xd800) << 10) + u32::from(second) - 0xdc00
-            } else {
-                u32::from(first)
-            };
-            result.push(char::from_u32(n).context("invalid Excel Unicode escape")?);
+    let mut decoded = None;
+    let mut tail = raw;
+    while let Some((i, first)) = tail
+        .match_indices("_x")
+        .find_map(|(i, _)| parse(&tail[i..]).map(|unit| (i, unit)))
+    {
+        let result = decoded.get_or_insert_with(|| String::with_capacity(raw.len()));
+        result.push_str(&tail[..i]);
+        tail = &tail[i + 7..];
+        let n = if (0xd800..=0xdbff).contains(&first) {
+            let second = parse(tail)
+                .filter(|c| (0xdc00..=0xdfff).contains(c))
+                .context("unpaired Excel Unicode escape")?;
+            tail = &tail[7..];
+            0x10000 + ((u32::from(first) - 0xd800) << 10) + u32::from(second) - 0xdc00
         } else {
-            result.push('_');
-            s = &s[1..];
-        }
+            u32::from(first)
+        };
+        result.push(char::from_u32(n).context("invalid Excel Unicode escape")?);
     }
-    result.push_str(s);
-    Ok(result)
+    if let Some(mut result) = decoded {
+        result.push_str(tail);
+        Ok(Cow::Owned(result))
+    } else {
+        Ok(Cow::Borrowed(raw))
+    }
 }
 
 struct StringTable {
@@ -831,7 +834,7 @@ fn cook(
     }
     if cell.typ == "inlineStr" && cell.inline {
         return Ok(match excel_string(raw) {
-            Ok(s) => value(Kind::Text, s),
+            Ok(s) => value(Kind::Text, s.into_owned()),
             Err(_) => bad("invalid_string", "invalid Excel string escape"),
         });
     }
@@ -857,7 +860,7 @@ fn cook(
             }
         }
         "str" => match excel_string(raw) {
-            Ok(s) => value(Kind::Text, s),
+            Ok(s) => value(Kind::Text, s.into_owned()),
             Err(_) => bad("invalid_string", "invalid Excel string escape"),
         },
         "d" => {
@@ -1306,7 +1309,9 @@ impl Workbook {
                     } else if in_cols && depth == 3 && s.local_name().as_ref() == b"tableColumn" {
                         if let Some(table) = result.as_mut() {
                             ensure!(table.names.len() < MAX_COLS, "too many XLSX table columns");
-                            table.names.push(excel_string(&required(s, b"name")?)?);
+                            table
+                                .names
+                                .push(excel_string(&required(s, b"name")?)?.into_owned());
                         }
                     }
                 } else if let Event::End(s) = ev {
@@ -1438,7 +1443,21 @@ mod tests {
         zip.finish().unwrap();
         (f, Scratch::new(None, 64 << 20).unwrap())
     }
-    const STRINGS: &str = r#"<sst><si><t>final</t></si><si><r><t xml:space="preserve">  Group</t></r><rPh><t>sound</t></rPh><r><t>  </t></r></si></sst>"#;
+    // The first entry splits an escaped 'n' across rich text runs.
+    const STRINGS: &str = r#"<sst><si><r><t>fi_x0</t></r><r><t>06E_al</t></r></si><si><r><t xml:space="preserve">  Group</t></r><rPh><t>sound</t></rPh><r><t>  </t></r></si></sst>"#;
+
+    #[test]
+    fn excel_strings_borrow_literals_and_decode_utf16_escapes() -> Result<()> {
+        for literal in ["", "automobile 🦆", "name_x2", "_x00Q1_", "_x🦆_"] {
+            assert!(matches!(excel_string(literal)?, Cow::Borrowed(s) if s == literal));
+        }
+        let mixed = "_xBAD_x0041_ / _x005F_x0041_ / _xD83E__xDD86_ / _xQ";
+        assert_eq!(excel_string(mixed)?, "_xBADA / _x0041_ / 🦆 / _xQ");
+        for unpaired in ["_xD83E_", "_xD83E__x0041_", "_xDD86_"] {
+            assert!(excel_string(unpaired).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn sparse_types_and_disk_strings() {
