@@ -60,8 +60,14 @@ def run(exe, dest):
         assert len(model_component.encode('utf-16-le'))//2 == 255
         pbip = a/project/(project+'.pbip')
         app.publish('Create Power BI project',a,pbip,240)
-        app.button('Open project').wait('visible enabled',timeout=20)
         assert pbip.is_file() and (a/project/model_component).is_dir()
+        button = app.button('Open project')
+        button.wait('exists enabled',timeout=20)
+        # Both long filenames wrap in this compact window. A keyboard user
+        # can reach the project actions beyond the initial viewport.
+        app.window.set_focus()
+        send_keys('^{END}')
+        button.wait('visible enabled',timeout=10)
         print('Published long uppercase-HTML name and generated sibling project with a 255-UTF-16-unit SemanticModel folder, preserving the supplementary character; verified PBIP and semantic model.',flush=True)
     except BaseException:
         app.diagnostics()
