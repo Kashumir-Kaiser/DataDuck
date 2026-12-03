@@ -7,7 +7,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
 };
-use tempfile::{NamedTempFile, TempDir};
+use tempfile::NamedTempFile;
 
 pub const DEFAULT_SCRATCH_GIB: u64 = 24;
 pub const FREE_RESERVE: u64 = 2 << 30;
@@ -27,12 +27,20 @@ struct Usage {
     error: Option<String>,
 }
 struct Inner {
-    // Close the exclusive owner file before removing its run directory on Windows.
-    _owner: File,
-    dir: TempDir,
+    owner: Option<File>,
+    dir: PathBuf,
     usage: Mutex<Usage>,
     limit: u64,
 }
+impl Drop for Inner {
+    fn drop(&mut self) {
+        if let Some(owner) = self.owner.take() {
+            let _ =
+                crate::gui_scratch::clean_owned_run(&self.dir, owner, &|p| std::fs::remove_file(p));
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Scratch(Arc<Inner>);
 impl Scratch {
@@ -49,14 +57,14 @@ impl Scratch {
         let owner = File::create(dir.path().join(".dataduck-run"))?;
         fs2::FileExt::try_lock_exclusive(&owner)?;
         Ok(Self(Arc::new(Inner {
-            _owner: owner,
-            dir,
+            owner: Some(owner),
+            dir: dir.keep(),
             usage: Mutex::new(Usage::default()),
             limit,
         })))
     }
     pub fn path(&self) -> &Path {
-        self.0.dir.path()
+        &self.0.dir
     }
     pub fn create(&self) -> io::Result<ScratchFile> {
         check_cancel()?;

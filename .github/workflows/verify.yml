@@ -22,6 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - run: node --test tests/desktop-validation.cjs
       - run: cargo test --locked
       - run: cargo build --locked --release
       - name: Exercise Explorer and the HTML-first launcher from a standalone executable

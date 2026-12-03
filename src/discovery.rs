@@ -14,7 +14,7 @@ pub struct Input {
 // Covers the identity index, owned paths, sorting and the final list.
 pub(crate) const MANIFEST_BUDGET: usize = 48 << 20;
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum FileId {
+pub(crate) enum FileId {
     Native(u64, u128),
     #[cfg(windows)]
     CanonicalPath(std::sync::Arc<Path>),
@@ -22,26 +22,40 @@ enum FileId {
 
 #[cfg(unix)]
 fn file_id(path: &Path) -> Result<FileId> {
+    Ok(metadata_id(std::fs::metadata(path)?))
+}
+
+#[cfg(unix)]
+fn metadata_id(info: std::fs::Metadata) -> FileId {
     use std::os::unix::fs::MetadataExt;
-    let info = std::fs::metadata(path)?;
-    Ok(FileId::Native(info.dev(), u128::from(info.ino())))
+    FileId::Native(info.dev(), u128::from(info.ino()))
+}
+
+#[cfg(unix)]
+pub(crate) fn opened_file_id(file: &std::fs::File) -> Result<FileId> {
+    Ok(metadata_id(file.metadata()?))
 }
 
 #[cfg(windows)]
 fn file_id(path: &Path) -> Result<FileId> {
-    use std::mem::{size_of, MaybeUninit};
     use std::os::windows::fs::OpenOptionsExt;
+    // Discovery only needs metadata access.
+    let file = std::fs::OpenOptions::new().access_mode(0).open(path)?;
+    opened_file_id(&file)
+}
+
+#[cfg(windows)]
+pub(crate) fn opened_file_id(file: &std::fs::File) -> Result<FileId> {
+    use std::mem::{size_of, MaybeUninit};
+    use std::os::windows::ffi::OsStringExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
-        BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO,
+        GetFinalPathNameByHandleW, BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO,
     };
-    // Identity lookup requires metadata only. The reader opens the data stream once.
-    let file = std::fs::OpenOptions::new().access_mode(0).open(path)?;
     let handle = file.as_raw_handle();
     let mut info = MaybeUninit::<FILE_ID_INFO>::uninit();
-    // Both queries fully initialize their output on success. Drop the handle after
-    // copying its ID so discovery can process more inputs than the open-file limit.
+    // Both queries fully initialize their output on success.
     unsafe {
         if GetFileInformationByHandleEx(
             handle,
@@ -57,18 +71,32 @@ fn file_id(path: &Path) -> Result<FileId> {
             }
         }
         let mut legacy = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
-        if GetFileInformationByHandle(handle, legacy.as_mut_ptr()) == 0 {
-            return Ok(FileId::CanonicalPath(path.canonicalize()?.into()));
+        if GetFileInformationByHandle(handle, legacy.as_mut_ptr()) != 0 {
+            let info = legacy.assume_init();
+            let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+            if index != 0 {
+                return Ok(FileId::Native(
+                    u64::from(info.dwVolumeSerialNumber),
+                    u128::from(index),
+                ));
+            }
         }
-        let info = legacy.assume_init();
-        let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
-        if index == 0 {
-            return Ok(FileId::CanonicalPath(path.canonicalize()?.into()));
+    }
+    // Some filesystems supply no file ID. Resolve the existing canonical-path
+    // fallback from this handle too, so a rename cannot redirect the lookup.
+    let mut buffer = vec![0u16; 260];
+    loop {
+        let length = unsafe {
+            GetFinalPathNameByHandleW(handle, buffer.as_mut_ptr(), buffer.len() as u32, 0)
+        };
+        if length == 0 {
+            return Err(std::io::Error::last_os_error().into());
         }
-        Ok(FileId::Native(
-            u64::from(info.dwVolumeSerialNumber),
-            u128::from(index),
-        ))
+        if (length as usize) < buffer.len() {
+            let path = std::ffi::OsString::from_wide(&buffer[..length as usize]);
+            return Ok(FileId::CanonicalPath(PathBuf::from(path).into()));
+        }
+        buffer.resize(length as usize, 0);
     }
 }
 

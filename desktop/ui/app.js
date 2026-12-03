@@ -7,6 +7,8 @@ let locked = false;
 let published = null;
 let revision = 0;
 let debounce;
+let validating = false;
+let validationPending = false;
 
 function controls() {
   for (const id of ['choose','add','clear','newReport','openDashboard','openProject','showFolder']) el(id).disabled = locked;
@@ -16,17 +18,34 @@ function controls() {
   el('createProject').disabled = el('projectName').disabled;
 }
 
-async function validate() {
-  const current = ++revision;
+function invalidateValidation() {
+  ++revision;
+  clearTimeout(debounce);
+  validationPending = false;
   el('create').disabled = true;
+}
+
+async function validate() {
   if (locked || !selection.count || published) return;
-  let problem = '';
-  try { await invoke('validate', { name: manual }); }
-  catch (e) { problem = String(e); }
-  if (current !== revision || locked || published) return;
-  el('nameError').textContent = problem;
-  el('name').setAttribute('aria-invalid', String(Boolean(problem)));
-  el('create').disabled = Boolean(problem);
+  if (validating) {
+    validationPending = true;
+    return;
+  }
+  validating = true;
+  try {
+    do {
+      validationPending = false;
+      const current = revision;
+      let problem = '';
+      try { await invoke('validate', { name: manual }); }
+      catch (e) { problem = String(e); }
+      if (current === revision) {
+        el('nameError').textContent = problem;
+        el('name').setAttribute('aria-invalid', String(Boolean(problem)));
+        el('create').disabled = Boolean(problem);
+      }
+    } while (validationPending);
+  } finally { validating = false; }
 }
 
 function drawSelection(value) {
@@ -63,7 +82,7 @@ function drawResult(result) {
 async function action(fn) {
   if (locked) return;
   locked = true;
-  ++revision;
+  invalidateValidation();
   controls();
   el('error').textContent = '';
   try { await fn(); }
@@ -111,9 +130,7 @@ for (const id of ['newReport','clear']) el(id).onclick = () => action(async () =
 });
 el('name').oninput = event => {
   manual = event.target.value;
-  ++revision;
-  el('create').disabled = true;
-  clearTimeout(debounce);
+  invalidateValidation();
   debounce = setTimeout(validate, 150);
 };
 el('name').onblur = () => { if (!manual) el('name').value = selection.automatic; };

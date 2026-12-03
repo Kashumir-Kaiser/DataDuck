@@ -1,9 +1,8 @@
 //! Bounded delimited-text reader. Record and physical line numbers are one-based.
 use std::fs::File;
 use std::io::{self, Read};
-use std::path::Path;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use encoding_rs::WINDOWS_1252;
 
 use crate::model::{Cell, Event, Issue, Kind, Row, MAX_CELL, MAX_COLS, MAX_ROW};
@@ -11,14 +10,12 @@ use crate::model::{Cell, Event, Issue, Kind, Row, MAX_CELL, MAX_COLS, MAX_ROW};
 const CHUNK: usize = 64 * 1024;
 
 pub fn read(
-    path: &Path,
+    file: File,
     delimiter: u8,
     encoding: Option<&str>,
     emit: impl FnMut(Event) -> Result<bool>,
 ) -> Result<String> {
-    let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
     read_stream(file, delimiter, encoding, Limits::default(), emit)
-        .with_context(|| format!("reading {}", path.display()))
 }
 
 #[derive(Clone, Copy)]

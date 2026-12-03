@@ -1,6 +1,7 @@
 #[cfg(any(windows, test))]
 pub(crate) use pipeline::export_session;
 mod facts;
+pub(crate) use facts::validate_profile_names;
 mod pipeline;
 mod planner;
 mod render;

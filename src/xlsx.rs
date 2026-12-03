@@ -36,8 +36,7 @@ fn le64(b: &[u8]) -> u64 {
 
 // ZipArchive eagerly collects its directory. Check the bounded EOCD trailer
 // and ZIP64 record before handing it the file. A workbook is a plain ZIP.
-fn open_zip(path: &Path) -> Result<ZipArchive<File>> {
-    let mut file = File::open(path)?;
+fn open_zip(mut file: File) -> Result<ZipArchive<File>> {
     let length = file.metadata()?.len();
     let start = length.saturating_sub(65_535 + 22);
     file.seek(SeekFrom::Start(start))?;
@@ -955,7 +954,11 @@ pub struct Workbook {
 
 impl Workbook {
     pub fn open(path: &Path, scratch: &Scratch) -> Result<Self> {
-        let mut archive = open_zip(path)?;
+        Self::from_file(File::open(path)?, scratch)
+    }
+
+    pub fn from_file(file: File, scratch: &Scratch) -> Result<Self> {
+        let mut archive = open_zip(file)?;
         let meta = metadata(&mut archive)?;
         let formats = meta
             .styles

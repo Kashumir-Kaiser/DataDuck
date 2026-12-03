@@ -181,7 +181,17 @@ fn render(
         let inf = g.inference(headers.len(), None)?;
         let mut profiler = Profiler::new(&headers, inf, &s)?;
         if retain && incompatibility.is_none() {
-            profiler.defer_powerbi();
+            match headers
+                .iter()
+                .try_for_each(|name| powerbi::validate_profile_names(&g.name, name))
+            {
+                Ok(()) => profiler.defer_powerbi(),
+                Err(e) => {
+                    incompatibility = Some(e.to_string());
+                    retained.clear();
+                    summaries.clear();
+                }
+            }
         }
         let mut csv = if let Some(d) = &clean {
             let f = File::create(d.path().join(format!("table-{:04}.csv", gi + 1)))?;
@@ -368,6 +378,80 @@ mod tests {
         let run_dir = report.project_data()?.scratch.path().to_owned();
         drop(report);
         assert!(!run_dir.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn replacement_hard_link_counts_once_in_dashboard_and_project() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        let [a, b, c] = ["A.csv", "B.csv", "C.csv"].map(|name| dir.join(name));
+        fs::write(&a, "Product,Cost\nOriginal,1\n")?;
+        fs::write(&b, "Product,Cost\nReplacement,2\n")?;
+        fs::write(&c, "Product,Cost\nThird,3\n")?;
+        let mut selection = discovery::SelectionManifest::default();
+        selection.add(&[a.clone(), b.clone()])?;
+        fs::remove_file(&a)?;
+        fs::hard_link(&b, &a)?;
+        selection.add(&[c])?;
+        let report = create(
+            selection.inputs()?,
+            dir.join("sales.html"),
+            &dir.join("sessions"),
+            &|_| {},
+        )?;
+        assert_eq!((report.rows, report.skipped), (2, 0));
+
+        let project = dir.join("SalesBI");
+        powerbi::export_session(&report, &project, &|_| {})?;
+        let snapshot = fs::read_dir(project.join("DataDuck/snapshots"))?
+            .next()
+            .unwrap()?
+            .path();
+        let contract: powerbi::Contract =
+            serde_json::from_reader(File::open(project.join("DataDuck/contract.json"))?)?;
+        assert_eq!(contract.tables.len(), 1);
+        let fact = snapshot.join(format!("fact-{}.csv", contract.tables[0].id));
+        let rows = csv::Reader::from_path(fact)?
+            .deserialize()
+            .collect::<csv::Result<Vec<BTreeMap<String, String>>>>()?;
+        let values: Vec<_> = rows
+            .iter()
+            .map(|row| (row["Source"].as_str(), row["F0001"].as_str()))
+            .collect();
+        assert_eq!(values, [("A.csv", "Replacement"), ("C.csv", "Third")]);
+        Ok(())
+    }
+
+    #[test]
+    fn header_limit_controls_deferred_export_and_scratch_retention() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        let input = dir.join("source.csv");
+        let root = dir.join("sessions");
+        let at_limit = "🦆".repeat(16_000);
+        for (ending, compatible) in [("", true), ("x", false)] {
+            fs::write(&input, format!("{at_limit}{ending},Cost\nDuck,2\n"))?;
+            let scratch = Scratch::new(Some(&root), 1 << 24)?;
+            let run = scratch.path().to_owned();
+            let report = create_with_scratch(
+                input_files(std::slice::from_ref(&input), &root)?,
+                dir.join(format!("header-{compatible}.html")),
+                scratch,
+                &|_| {},
+            )?;
+            assert!(report.html.is_file());
+            assert_eq!((report.rows, report.skipped), (1, 0));
+            assert_eq!(run.exists(), compatible);
+            if compatible {
+                assert!(report.incompatibility().is_none());
+                powerbi::export_session(&report, &dir.join("ValidBI"), &|_| {})?;
+            } else {
+                let reason = report.incompatibility().unwrap();
+                assert!(reason.contains("header longer than 32,000 UTF-16 units"));
+                assert!(report.project_data().is_err());
+            }
+        }
         Ok(())
     }
 

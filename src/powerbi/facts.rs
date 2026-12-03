@@ -56,6 +56,14 @@ fn fits_text(value: &str) -> bool {
     value.len() <= 32_000 || value.encode_utf16().take(32_001).count() <= 32_000
 }
 
+pub(crate) fn validate_profile_names(table: &str, header: &str) -> Result<()> {
+    ensure!(
+        fits_text(header) && fits_text(table),
+        "Power BI profile for table {table} has a header longer than 32,000 UTF-16 units"
+    );
+    Ok(())
+}
+
 pub struct SnapshotWriter {
     profile: Partition,
     missing: Partition,
@@ -95,10 +103,7 @@ impl SnapshotWriter {
         })
     }
     pub fn profile(&mut self, table: &str, c: &Column, rows: u64) -> Result<()> {
-        ensure!(
-            fits_text(&c.name) && fits_text(table),
-            "Power BI profile for table {table} has a header longer than 32,000 UTF-16 units"
-        );
+        validate_profile_names(table, &c.name)?;
         let mut reasons = Vec::with_capacity(c.missing_reasons.len());
         for (reason, count) in &c.missing_reasons {
             self.missing.serialize((table, &c.name, reason, count))?;

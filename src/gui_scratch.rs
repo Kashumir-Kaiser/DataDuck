@@ -1,7 +1,11 @@
 //! Serialize recovery with run creation, then respect the per-run owner lock.
+#[cfg(any(windows, test))]
 use anyhow::{ensure, Result};
+#[cfg(any(windows, test))]
 use fs2::FileExt;
-use std::fs::{self, File, OpenOptions};
+#[cfg(any(windows, test))]
+use std::fs::OpenOptions;
+use std::fs::{self, File};
 use std::io;
 use std::path::Path;
 
@@ -16,6 +20,7 @@ fn plain(path: &Path, directory: bool) -> io::Result<bool> {
     }
     Ok(if directory { m.is_dir() } else { m.is_file() })
 }
+#[cfg(any(windows, test))]
 pub fn coordinate(root: &Path) -> Result<File> {
     fs::create_dir_all(root)?;
     ensure!(plain(root, true)?, "invalid GUI scratch root");
@@ -59,6 +64,17 @@ fn clean_run(path: &Path, remove_temp: &impl Fn(&Path) -> io::Result<()>) -> io:
     }
     let owner = OpenOptions::new().read(true).write(true).open(&marker)?;
     FileExt::try_lock_exclusive(&owner)?;
+    clean_owned_run(path, owner, remove_temp)
+}
+
+pub(crate) fn clean_owned_run(
+    path: &Path,
+    owner: File,
+    remove_temp: &impl Fn(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    if !plain(path, true)? {
+        return Ok(());
+    }
 
     // Keep the owner marker until every recognized scratch file is gone. An
     // inaccessible file must remain eligible for the next recovery attempt.
@@ -77,14 +93,13 @@ fn clean_run(path: &Path, remove_temp: &impl Fn(&Path) -> io::Result<()>) -> io:
         }
     }
     drop(owner);
-    fs::remove_file(marker)?;
+    fs::remove_file(path.join(".dataduck-run"))?;
     // Unrecognized files, directories and published outputs stay in place.
     match fs::remove_dir(path) {
         Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(()),
         result => result,
     }
 }
-#[cfg(any(windows, test))]
 fn random_suffix(s: &str) -> bool {
     s.len() == 6 && s.bytes().all(|c| c.is_ascii_alphanumeric())
 }
@@ -134,6 +149,25 @@ mod tests {
         assert!(!other.exists());
         recover(root)?;
         assert!(!blocked.exists());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn normal_teardown_with_a_held_segment_can_be_recovered() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let t = tempfile::tempdir()?;
+        let scratch = crate::resource::Scratch::new(Some(t.path()), 1024)?;
+        let run = scratch.path().to_owned();
+        let segment = scratch.create()?.park()?;
+        let child = segment.path().to_owned();
+        let held = OpenOptions::new().read(true).share_mode(1).open(&child)?;
+        drop(segment);
+        drop(scratch);
+        assert!(child.is_file() && run.join(".dataduck-run").is_file());
+        drop(held);
+        recover(t.path())?;
+        assert!(!run.exists());
         Ok(())
     }
 

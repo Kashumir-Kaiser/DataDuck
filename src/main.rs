@@ -3,7 +3,6 @@ mod delimited;
 #[cfg(windows)]
 mod desktop;
 mod discovery;
-#[cfg(any(windows, test))]
 mod gui_scratch;
 mod layout;
 mod manifest;
@@ -26,7 +25,7 @@ use layout::{Config, Layout, SourceRule};
 use model::{Event, Issue, Kind, Row, Source};
 use profile::{Inference, Profiler};
 use resource::{Scratch, ScratchFile};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -130,8 +129,14 @@ fn delimiter(p: &Path, r: &SourceRule) -> u8 {
         .map(|d| d.as_bytes()[0])
         .unwrap_or(if extension(p) == "tsv" { b'\t' } else { b',' })
 }
-fn read_text(p: &Path, r: &SourceRule, f: impl FnMut(Event) -> Result<bool>) -> Result<String> {
-    delimited::read(p, delimiter(p, r), r.encoding.as_deref(), f)
+fn read_text(
+    file: File,
+    p: &Path,
+    r: &SourceRule,
+    f: impl FnMut(Event) -> Result<bool>,
+) -> Result<String> {
+    delimited::read(file, delimiter(p, r), r.encoding.as_deref(), f)
+        .with_context(|| format!("reading {}", p.display()))
 }
 
 fn row_bytes(r: &Row) -> usize {
@@ -655,7 +660,7 @@ fn inspect(o: Inspect) -> Result<()> {
             .unwrap_or(&default);
         println!("File {label}");
         preview(rule, &mut |cb| {
-            read_text(&f, rule, cb)?;
+            read_text(File::open(&f)?, &f, rule, cb)?;
             Ok(())
         })?;
     }
@@ -794,6 +799,7 @@ fn ingest(
         keys: HashMap::new(),
     };
     let total = files.len();
+    let mut processed = BTreeSet::new();
     for (index, f) in files.into_iter().enumerate() {
         progress(if extension(&f.path) == "xlsx" {
             dashboard::Phase::ReadingWorkbook(index + 1, total)
@@ -801,11 +807,25 @@ fn ingest(
             dashboard::Phase::ReadingText(index + 1, total)
         });
         s.check()?;
+        // Selection can outlive a rename or replacement. Identify the same stream
+        // we pass to the parser, keeping only its identity between inputs.
+        let file = match File::open(&f.path) {
+            Ok(file) => file,
+            Err(e) => {
+                data.skip(&f.label, None, e.into(), issues)?;
+                continue;
+            }
+        };
+        let id = discovery::opened_file_id(&file)
+            .with_context(|| format!("identify input {}", f.path.display()))?;
+        if !processed.insert(id) {
+            continue;
+        }
         if !quiet {
-            eprintln!("Reading {} ({} bytes)", f.label, f.path.metadata()?.len());
+            eprintln!("Reading {} ({} bytes)", f.label, file.metadata()?.len());
         }
         if extension(&f.path) == "xlsx" {
-            let mut w = match xlsx::Workbook::open(&f.path, s) {
+            let mut w = match xlsx::Workbook::from_file(file, s) {
                 Ok(w) => w,
                 Err(e) => {
                     s.check()?;
@@ -840,7 +860,9 @@ fn ingest(
                 .rule_for(&f.label, None)
                 .context(InvalidSettings)?
                 .unwrap_or(&default);
-            data.capture(&f.label, None, r, s, issues, |cb| read_text(&f.path, r, cb))?;
+            data.capture(&f.label, None, r, s, issues, |cb| {
+                read_text(file, &f.path, r, cb)
+            })?;
         }
     }
     ensure!(
