@@ -4,9 +4,9 @@ Turn local Excel workbooks and delimited files into a single interactive HTML da
 
 ## Run on Windows
 
-Download the [Windows x64 desktop executable](https://github.com/Kashumir-Kaiser/DataDuck/releases/download/desktop-rc.1/dataduck.exe) and double-click it to open the launcher. Choose one or more XLSX, CSV, or TSV files, set the dashboard name and folder, then select **Create dashboard**. **Open dashboard** opens the published HTML in your default browser. The launcher uses the installed [Evergreen WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/).
+Download the [Windows x64 desktop executable](https://github.com/Kashumir-Kaiser/DataDuck/releases/download/desktop-rc.2/dataduck.exe) and double-click it to open the launcher. Choose one or more XLSX, CSV, or TSV files, set the dashboard name and folder, then select **Create dashboard**. **Open dashboard** opens the published HTML in your default browser. The launcher uses the installed [Evergreen WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/).
 
-**Create Power BI project** uses the cleaned data from that dashboard, including when the input has since been moved. A dashboard named `Prices.html` defaults to `PricesBI/PricesBI.pbip`. Successful export, **New report**, and closing DataDuck release the session scratch. A failed export can be retried with a new project folder name.
+**Create Power BI project** uses the cleaned data from that dashboard, including when the input has since been moved. A dashboard named `Prices.html` defaults to `PricesBI/PricesBI.pbip`. Successful export, **New report**, and closing DataDuck release the session scratch. If a cell exceeds Power BI’s text limit, DataDuck finishes the HTML, shows the source, row, and field, and releases the temporary export data. A project-folder collision leaves the cleaned data available to retry.
 
 Run `.\dataduck.exe prompt` for the terminal in the executable’s folder. The prompt displays `.\DataDuck `. Type a command and its arguments, quoting paths that contain spaces.
 
@@ -173,13 +173,13 @@ python scripts/windows-desktop/launcher.py --benchmark --exe .\dataduck.exe --ba
 
 The benchmark driver generates inputs, measures the release process, and validates report counts against the generated data. Remove `--small` for the full matrix. It covers one large CSV, many files, a large XLSX shared-string table, high compression, wide sparse sheets, and high and low cardinality. The Windows and Linux CI workflow builds the executable and runs the smoke matrix. A manual workflow input runs the full Windows matrix.
 
-Two Linux release runs illustrate the resource tradeoff. A 1.10 GB CSV with one million records used about 40 MiB peak resident memory and 1.15 GB scratch. A 1.098 GB XLSX with 258,672 distinct long labels used about 39 MiB peak resident memory and 3.04 GB scratch. The Windows desktop release candidate was benchmarked against the published v0.2.0 CLI on a Windows 11 Pro Hyper-V guest with 4 GiB fixed memory and two virtual CPUs. The table gives three-run medians. Startup ends when the file-picker button is available. HTML and project timings end when the output is published.
+Two Linux release runs illustrate the resource tradeoff. A 1.10 GB CSV with one million records used about 40 MiB peak resident memory and 1.15 GB scratch. A 1.098 GB XLSX with 258,672 distinct long labels used about 39 MiB peak resident memory and 3.04 GB scratch. The Windows desktop release candidate `desktop-rc.2` was benchmarked against the published v0.2.0 CLI on a Windows 11 Pro Hyper-V guest with 4 GiB fixed memory and two virtual CPUs. The table gives three-run medians. Startup ends when the file-picker button is available. The GUI timer starts when the enabled button is invoked. The CLI timer starts at process launch. Both end when a Windows directory-change notification reveals the published output.
 
 | Input | Startup | v0.2.0 HTML | Desktop HTML | Deferred Power BI | HTML change |
 |---|---:|---:|---:|---:|---:|
-| 1.10 GB CSV | 1.88 s | 70.94 s | 55.38 s | 22.36 s | −21.93% |
-| 1.098 GB XLSX | 1.72 s | 27.08 s | 29.81 s | 10.14 s | +10.08% |
-| 128 CSV files | 1.86 s | 74.42 s | 55.23 s | 23.63 s | −25.79% |
-| Sparse sheet, 8,192 columns | 1.48 s | 0.27 s | 0.61 s | 1.50 s | +121.47% |
+| 1.10 GB CSV | 1.49 s | 50.80 s | 39.72 s | 17.82 s | -21.81% |
+| 1.098 GB XLSX | 1.62 s | 32.97 s | 33.20 s | 12.87 s | +0.71% |
+| 128 CSV files | 1.35 s | 44.25 s | 35.95 s | 14.80 s | -18.75% |
+| Sparse sheet, 8,192 columns | 1.05 s | 0.14 s | 0.17 s | 0.62 s | +21.01% |
 
-The large CSV met the 10% HTML target. The XLSX exceeded the target by 0.023 s. Across the 12 runs the highest aggregate commit was 175,509,504 bytes. The recorded data includes simultaneous private working-set samples, peak scratch and the baseline CLI counters. [Download the full benchmark](https://github.com/Kashumir-Kaiser/DataDuck/releases/download/desktop-rc.1/windows11-4gb-benchmark.json)
+Both large inputs met the 10% HTML target. Across the 12 runs, the highest aggregate commit was 175,607,808 bytes. The full results include individual timings, simultaneous private working-set samples, and peak scratch usage. [Download the full benchmark](https://github.com/Kashumir-Kaiser/DataDuck/releases/download/desktop-rc.2/windows11-4gb-benchmark.json)
