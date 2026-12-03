@@ -61,13 +61,19 @@ def run(exe, dest):
         pbip = a/project/(project+'.pbip')
         app.publish('Create Power BI project',a,pbip,240)
         assert pbip.is_file() and (a/project/model_component).is_dir()
-        button = app.button('Open project')
-        button.wait('exists enabled',timeout=20)
-        # Both long filenames wrap in this compact window. A keyboard user
-        # can reach the project actions beyond the initial viewport.
+        # UIA's default child_window search filters off-screen elements. Using
+        # the same keyboard navigation as the user also scrolls the control into view.
         app.window.set_focus()
-        send_keys('^{END}')
-        button.wait('visible enabled',timeout=10)
+        def project_focused():
+            for button in app.window.descendants(control_type='Button'):
+                if button.element_info.automation_id == 'openProject' and button.element_info.element.CurrentHasKeyboardFocus:
+                    return button.is_enabled()
+            return False
+        for _ in range(12):
+            send_keys('{TAB}', pause=.15)
+            if project_focused():
+                break
+        assert project_focused(), 'Keyboard navigation did not focus the enabled Open project button'
         print('Published long uppercase-HTML name and generated sibling project with a 255-UTF-16-unit SemanticModel folder, preserving the supplementary character; verified PBIP and semantic model.',flush=True)
     except BaseException:
         app.diagnostics()
