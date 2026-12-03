@@ -3,6 +3,10 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import win32clipboard
+import win32con
+from pywinauto.keyboard import send_keys
+from pywinauto.timings import wait_until
 
 from launcher import Launcher
 
@@ -12,11 +16,9 @@ def run(exe, dest):
     b = dest / 'b'
     a.mkdir()
     b.mkdir()
-    indexed = []
     for i in range(1000):
         path = (a if i % 2 == 0 else b) / f'{i:03}.csv'
         path.write_text(f'Make,Price\nTest,{i}\n')
-        indexed.append(path)
     app = Launcher(exe)
     try:
         # Short absolute paths stay below Explorer's 260-character typed-name
@@ -36,7 +38,18 @@ def run(exe, dest):
 
         stem = 'a'*237+'\U0001f986'+'b'*8
         html = a/(stem+'.HTML')
-        app.enter('Dashboard name',html.name)
+        edit = app.edit('Dashboard name')
+        edit.wait('visible enabled')
+        edit.click_input()
+        win32clipboard.OpenClipboard()
+        try:
+            win32clipboard.EmptyClipboard()
+            win32clipboard.SetClipboardData(win32con.CF_UNICODETEXT, html.name)
+        finally:
+            win32clipboard.CloseClipboard()
+        send_keys('^a^v')
+        wait_until(15, .1, lambda: app.edit('Dashboard name').get_value() == html.name)
+
         app.publish('Create dashboard',a,html,240)
         app.button('Open dashboard').wait('visible enabled',timeout=20)
         app.text('1,000 accepted rows').wait('visible')
