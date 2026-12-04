@@ -1,0 +1,39 @@
+name: Exercise large Explorer selections and Unicode project names
+on:
+  push:
+    branches: [dataduck-native-edges-ci-final]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  native-edges:
+    runs-on: windows-2025
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - name: Wait for the exact candidate binary
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $id = 46993109730
+          $end = (Get-Date).AddMinutes(40)
+          do {
+            $artifacts = (gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$id/artifacts" | ConvertFrom-Json).artifacts
+            if ($artifacts.name -contains 'dataduck-windows-x64') { exit 0 }
+            if ((gh run view $id --json status --jq .status) -eq 'completed') { throw 'Build completed without a binary' }
+            Start-Sleep -Seconds 20
+          } while ((Get-Date) -lt $end)
+          throw 'Wait for binary expired'
+      - uses: actions/download-artifact@v4
+        with:
+          name: dataduck-windows-x64
+          run-id: 46993109730
+          github-token: ${{ github.token }}
+          path: bin
+      - shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m pip install pywinauto==0.6.9 psutil==7.1.3
+          $env:PYTHONUTF8 = '1'
+          python scripts/windows-desktop/native-edges.py bin/dataduck.exe
