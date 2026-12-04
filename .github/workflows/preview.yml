@@ -1,0 +1,73 @@
+name: Publish verified Windows desktop build and benchmark
+on:
+  push:
+    branches: [package-desktop-preview]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Wait for the paired benchmark and native acceptance checks
+        run: |
+          gh run watch 46350806706 --exit-status --interval 60
+          gh run view 46352738718 --json conclusion --jq .conclusion | grep -Fx success
+      - uses: actions/download-artifact@v4
+        with:
+          name: dataduck-windows-x64
+          run-id: 46350720846
+          github-token: ${{ github.token }}
+          path: release
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows11-4gb-benchmark
+          run-id: 46350806706
+          github-token: ${{ github.token }}
+          path: results
+      - name: Validate all twelve runs and publish the exact executable and results
+        run: |
+          cd release
+          sha256sum -c dataduck.exe.sha256
+          echo '77edb95271a04a39200f57e065faed72588190bbf5cb4daff0fc5efde4310b42  dataduck.exe' | sha256sum -c -
+          python - <<'PY'
+          from pathlib import Path
+          import json, re, statistics
+          p=json.loads(Path('../results/benchmark.json').read_text())
+          def load_ps(name):
+              data=Path('../results',name).read_bytes()
+              return data.decode('utf-16') if data.startswith(b'\xff\xfe') else data.decode('utf-8-sig')
+          guest=json.loads(load_ps('guest.json'))
+          assert guest['MemoryAssigned']==4*2**30 and not guest['DynamicMemoryEnabled']
+          assert set(p['medians'])=={'csv','xlsx','many','sparse'}
+          p.update(hyperv=guest, executable_sha256=Path('dataduck.exe.sha256').read_text().split()[0],
+                   baseline_tag='v0.2.0', baseline_executable_sha256='3c281de552aad0fb8fe1204953e1579a3520018eb28d933b14fb705ee541ce6c')
+          log=load_ps('driver.log')
+          counters=re.findall(r'(\d+) accepted rows; peak scratch (\d+) bytes; peak working set (\d+) bytes, peak commit (\d+) bytes;',log)
+          assert len(p['runs'])==len(counters)==12
+          for run, (count,scratch,ws,commit) in zip(p['runs'],counters):
+              run.update(accepted_rows=int(count),baseline_peak_scratch_bytes=int(scratch),
+                         baseline_peak_working_set_bytes=int(ws),baseline_peak_commit_bytes=int(commit))
+              assert run['peak_aggregate_commit'] <= run['job_limit_bytes'] <= 1_000_000_000
+              assert {'browser','renderer','gpu-process','utility'} <= set(run['webview2_process_kinds'])
+          for case, median in p['medians'].items():
+              rows=[r for r in p['runs'] if r['case']==case]
+              assert sorted(r['repeat'] for r in rows)==[1,2,3]
+              for key in ('baseline_peak_commit_bytes','baseline_peak_working_set_bytes','baseline_peak_scratch_bytes'):
+                  median[key]=statistics.median(r[key] for r in rows)
+          Path('windows11-4gb-benchmark.json').write_text(json.dumps(p,indent=2)+'\n')
+          names={'csv':'1.10 GB CSV','xlsx':'1.098 GB XLSX','many':'128 CSV files','sparse':'8,192-column sparse sheet'}
+          title='DataDuck Desktop for Windows x64'
+          lines=['Download **dataduck.exe** and double-click it to create an offline HTML dashboard. Choose **Create Power BI project** to export the same cleaned rows without reopening the inputs. Windows x64 and the Evergreen WebView2 runtime are required for the GUI. The CLI includes `build`, `inspect`, `powerbi`, and `prompt`.','','Three-run medians on a fixed 4 GiB Windows 11 Pro guest with two virtual CPUs. Each baseline and desktop pair used the same input on the same guest. Times are in seconds.','','| Workload | Startup | v0.2.0 HTML | Desktop HTML | Deferred Power BI | HTML change |','|---|---:|---:|---:|---:|---:|']
+          for case, label in names.items():
+              m=p['medians'][case]
+              lines.append(f"| {label} | {m['startup_seconds']:.2f} | {m['baseline_html_seconds']:.2f} | {m['html_seconds']:.2f} | {m['powerbi_seconds']:.2f} | {(m['html_ratio']-1)*100:+.1f}% |")
+          within=all(p['medians'][case]['html_ratio']<=1.10 for case in ('csv','xlsx'))
+          lines+=['',('Both large inputs met the 10% HTML timing target.' if within else 'At least one large input exceeded the 10% HTML timing target.'),'','The JSON attachment records all 12 runs, the kernel job limit and commit peak, simultaneous private working-set samples, and the scratch high-water mark. The effective aggregate job limit was 999,997,440 bytes after Windows rounded down to a page boundary.','','[Build and schema checks](https://github.com/Kashumir-Kaiser/DataDuck/actions/runs/46350720846) · [Windows 11 benchmark, offline launcher and Power BI Desktop save/reopen](https://github.com/Kashumir-Kaiser/DataDuck/actions/runs/46350806706) · [Missing-runtime and CLI check](https://github.com/Kashumir-Kaiser/DataDuck/actions/runs/46352738718)']
+          Path('notes.md').write_text('\n'.join(lines)+'\n')
+          PY
+          gh release create desktop-rc.1 dataduck.exe dataduck.exe.sha256 windows11-4gb-benchmark.json --target 6a370a0e1bf77a4baf2b68b19d80db048c849f7c --prerelease --latest=false --title 'DataDuck Desktop release candidate for Windows x64' --notes-file notes.md
