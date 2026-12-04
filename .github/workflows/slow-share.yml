@@ -1,0 +1,43 @@
+name: Validate the launcher while a Windows UNC lookup is pending
+on:
+  push:
+    branches: [dataduck-slow-share-ci-final]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  slow-share:
+    runs-on: windows-2025
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - name: Wait for the exact candidate binary
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $id = 46993109730
+          $end = (Get-Date).AddMinutes(40)
+          do {
+            $artifacts = (gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$id/artifacts" | ConvertFrom-Json).artifacts
+            if ($artifacts.name -contains 'dataduck-windows-x64') { exit 0 }
+            if ((gh run view $id --json status --jq .status) -eq 'completed') { throw 'Build completed without a binary' }
+            Start-Sleep -Seconds 20
+          } while ((Get-Date) -lt $end)
+          throw 'Wait for binary expired'
+      - uses: actions/download-artifact@v4
+        with:
+          name: dataduck-windows-x64
+          run-id: 46993109730
+          github-token: ${{ github.token }}
+          path: bin
+      - shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m pip install pywinauto==0.6.9 psutil==7.1.3
+          New-VMSwitch -Name 'DataDuck-UNC-test' -SwitchType Internal | Out-Null
+          $nic = Get-NetAdapter -Name 'vEthernet (DataDuck-UNC-test)'
+          New-NetIPAddress -InterfaceIndex $nic.ifIndex -IPAddress '198.18.72.1' -PrefixLength 30 | Out-Null
+          New-NetNeighbor -InterfaceIndex $nic.ifIndex -IPAddress '198.18.72.2' -LinkLayerAddress '02-00-00-00-00-02' -State Permanent | Out-Null
+          fsutil behavior set SymlinkEvaluation L2R:1
+          python scripts/windows-desktop/slow-share.py bin/dataduck.exe
