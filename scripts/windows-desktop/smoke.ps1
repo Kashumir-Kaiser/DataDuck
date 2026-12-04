@@ -100,8 +100,9 @@ function Verify-Model($port,$operation) {
 
 function Test-ReportEdit([string]$root, [string]$text) {
     $pages = Join-Path $root 'PriceSmoke.Report/definition/pages'
-    foreach ($visual in Get-ChildItem $pages -Recurse -File -Filter 'visual.json') {
-        if (Select-String -LiteralPath $visual.FullName -SimpleMatch $text -Quiet) { return $true }
+    foreach ($page in Get-ChildItem $pages -Recurse -File -Filter 'page.json') {
+        $definition = Get-Content -Raw -LiteralPath $page.FullName -Encoding UTF8 | ConvertFrom-Json
+        if ($definition.displayName -ceq $text) { return $true }
     }
     return $false
 }
@@ -115,12 +116,10 @@ try {
     Write-Diagnostics $desktopProcess loaded
 
     # Make a report edit in Desktop so that the document and its model are dirty.
-    if (-not (Invoke-DesktopButton $desktopProcess 'Text box')) { throw 'The Desktop Insert Text box command is unavailable.' }
-    Start-Sleep -Seconds 1
     if (-not $shell.AppActivate($desktopProcess.Id)) { throw 'Could not activate Desktop to enter the report edit.' }
-    $editText = 'DataDuck Desktop acceptance ' + [guid]::NewGuid().ToString('N')
-    $shell.SendKeys($editText)
-    $shell.SendKeys('{ESC}')
+    $editText = 'Acceptance ' + [guid]::NewGuid().ToString('N').Substring(0,12)
+    python "$PSScriptRoot/desktop-page.py" $desktopProcess.Id 'Table 1' $editText
+    if ($LASTEXITCODE -ne 0) { throw 'Desktop did not display the renamed report page.' }
     if (-not (Invoke-DesktopButton $desktopProcess 'Save')) { throw 'The Quick Access Save button is unavailable.' }
     $until = (Get-Date).AddMinutes(1)
     $persisted = $false
@@ -131,7 +130,7 @@ try {
     }
     if (-not $persisted) {
         Write-Diagnostics $desktopProcess save
-        throw 'The Desktop Save command did not persist both the text box and custom measure.'
+        throw 'The Desktop Save command did not persist both the renamed page and custom measure.'
     }
     Write-Host 'Desktop persisted the edited model definition.'
 
@@ -144,7 +143,9 @@ try {
     $reopenedPort = Get-ReportPort $reopenedProcess
     if ($reopenedPort -eq $port) { throw 'Both Desktop sessions reported the same engine port.' }
     Verify-Model $reopenedPort verify
-    if (-not (Test-ReportEdit $copy $editText)) { throw 'The reopened report definition is missing the saved text box edit.' }
+    if (-not (Test-ReportEdit $copy $editText)) { throw 'The reopened report definition is missing the saved page name.' }
+    python "$PSScriptRoot/desktop-page.py" $reopenedProcess.Id $editText
+    if ($LASTEXITCODE -ne 0) { throw 'The reopened Desktop window is missing the saved page.' }
     Write-Host 'The edited project saved, reopened and returned the expected values.'
 } finally {
     if ($null -ne $reopenedProcess) { Write-Diagnostics $reopenedProcess final }
