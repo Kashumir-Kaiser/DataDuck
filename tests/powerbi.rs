@@ -420,3 +420,25 @@ fn page_budget_keeps_unselected_tables_in_model_with_their_fact_rows() {
         assert!(snapshot.join(format!("fact-{name}.csv")).is_file());
     }
 }
+
+#[test]
+fn text_update_profiles_the_published_fact_values() {
+    let t = tempdir().unwrap();
+    let w = t.path();
+    fs::write(w.join("items.csv"), "Item\nDuck\n").unwrap();
+    cli(w, &["export", "items.csv", "-o", "Items"], 0);
+    let project = w.join("Items");
+    let original = snapshots(&project);
+    fs::write(w.join("items.csv"), "Item\n1.0\n1.00\n").unwrap();
+    cli(w, &["update-data", "items.csv", "-o", "Items"], 0);
+    let after = snapshots(&project);
+    let snapshot = after.difference(&original).next().unwrap();
+    let contract = json_file(&project.join("DataDuck/contract.json"));
+    let id = contract["tables"][0]["id"].as_str().unwrap();
+    let facts = records(&snapshot.join(format!("fact-{id}.csv")));
+    assert_eq!([&facts[0]["F0001"], &facts[1]["F0001"]], ["1.0", "1.00"]);
+    let cols = records(&snapshot.join("profile.csv"));
+    assert_eq!(cols[0]["Kind"], "text");
+    assert_eq!(cols[0]["Distinct"], "2");
+    assert_eq!(cols[0]["Mean"], "");
+}

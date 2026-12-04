@@ -63,7 +63,7 @@ impl Config {
         let name = relative_path.replace('\\', "/");
         for rule in &self.sources {
             let matches_path = rule.matcher.as_ref().is_some_and(|m| m.is_match(&name));
-            let matches_sheet = rule.sheet.as_deref().map_or(true, |s| Some(s) == sheet);
+            let matches_sheet = rule.sheet.as_deref().is_none_or(|s| Some(s) == sheet);
             if matches_path && matches_sheet {
                 ensure!(
                     found.is_none(),
@@ -118,6 +118,21 @@ pub struct ColumnRule {
 }
 
 impl SourceRule {
+    pub fn includes_issue(&self, issue: &Issue) -> bool {
+        // Cell conversion diagnostics apply to selected headers and data.
+        // Parser and worksheet structure errors retain their source-wide scope.
+        let Some(col) = issue.col else {
+            return true;
+        };
+        self.column_range
+            .is_none_or(|[first, last]| (first..=last).contains(&(col + 1)))
+            && (self.header_rows.binary_search(&issue.row).is_ok()
+                || (issue.row
+                    >= self.data_start_row.unwrap_or_else(|| {
+                        self.header_rows.last().map_or(1, |r| r.saturating_add(1))
+                    })
+                    && self.data_end_row.is_none_or(|end| issue.row <= end)))
+    }
     fn validate(&mut self) -> Result<()> {
         ensure!(!self.path.trim().is_empty(), "path is required");
         let glob = GlobBuilder::new(&self.path.replace('\\', "/"))
@@ -172,6 +187,9 @@ impl SourceRule {
                     "names length differs from column_range width"
                 );
             }
+        }
+        if let Some(encoding) = &self.encoding {
+            crate::delimited::validate_encoding(encoding)?;
         }
         if let Some(delimiter) = &self.delimiter {
             ensure!(
@@ -419,14 +437,15 @@ pub fn detect(probe: &[Row], rule: &SourceRule) -> Result<Layout> {
         }
         let head = nonempty[header_pos];
         let (first, end) = header_span(head, rule.column_range)?;
-        let data = &nonempty[header_pos + 1..];
+        let data = nonempty[header_pos + 1..]
+            .iter()
+            .filter(|r| r.number >= rule.data_start_row.unwrap_or(1));
         ensure!(text_header(head, first, end) || rule.names.is_some(),
             "ambiguous labels at row {}; inspect this source and configure header_rows and names, or headerless", head.number);
         // A malformed or short first data row can still be audited if later rows confirm width.
-        ensure!(data.iter().any(|r| compatible(r, first, end, rule.column_range.is_some())),
+        ensure!(data.clone().any(|r| compatible(r, first, end, rule.column_range.is_some())),
             "unconfirmed header width at row {}; inspect this source and configure header_rows or column_range", head.number);
         let all_text = data
-            .iter()
             .flat_map(|r| &r.cells)
             .filter(|c| (first..end).contains(&c.col) && populated(c))
             .all(header_label);
@@ -805,8 +824,10 @@ mod tests {
 
     #[test]
     fn normalizes_blanks_and_applies_exact_token_and_date_rules() {
-        let mut rule = SourceRule::default();
-        rule.header_rows = vec![3];
+        let mut rule = SourceRule {
+            header_rows: vec![3],
+            ..Default::default()
+        };
         rule.columns.insert(
             "region".into(),
             ColumnRule {
@@ -850,8 +871,10 @@ mod tests {
 
     #[test]
     fn rejects_data_outside_unrestricted_header_but_honors_configured_projection() {
-        let mut rule = SourceRule::default();
-        rule.header_rows = vec![10];
+        let mut rule = SourceRule {
+            header_rows: vec![10],
+            ..Default::default()
+        };
         let headers = [row(10, &["A", "B"])];
         let layout = detect(&headers, &rule).unwrap();
         let mut diag = vec![];
@@ -882,9 +905,11 @@ mod tests {
 
     #[test]
     fn explicit_multi_rows_empty_names_and_repeated_headers() {
-        let mut rule = SourceRule::default();
-        rule.header_rows = vec![4, 5];
-        rule.skip_repeated_headers = true;
+        let mut rule = SourceRule {
+            header_rows: vec![4, 5],
+            skip_repeated_headers: true,
+            ..Default::default()
+        };
         let layout = detect(
             &[row(4, &["Sales", "Sales"]), row(5, &["Order", "Amount"])],
             &rule,
@@ -912,9 +937,11 @@ mod tests {
 
     #[test]
     fn headerless_sparse_coordinates_and_empty_states() {
-        let mut rule = SourceRule::default();
-        rule.headerless = true;
-        rule.column_range = Some([10, 12]);
+        let rule = SourceRule {
+            headerless: true,
+            column_range: Some([10, 12]),
+            ..Default::default()
+        };
         let layout = detect(&[], &rule).unwrap();
         assert_eq!(layout.headers, ["column_10", "column_11", "column_12"]);
         let mut sparse = row(1048576, &["data"]);

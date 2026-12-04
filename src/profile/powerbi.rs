@@ -36,7 +36,7 @@ pub fn export_value(cell: &Cell, kind: Type) -> Result<Cow<'_, str>> {
     match classify(cell) {
         Value::Bool(b) => Ok(Cow::Borrowed(if b { "true" } else { "false" })),
         Value::Number(d, _) => Ok(Cow::Owned(d.label())),
-        Value::Date(d) => Ok(Cow::Owned(d.label())),
+        Value::Date(d) => Ok(Cow::Owned(d.label_for(kind))),
         Value::Text => bail!("inference mismatch in column {}", cell.col + 1),
     }
 }

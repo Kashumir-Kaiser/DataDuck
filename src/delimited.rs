@@ -53,6 +53,17 @@ impl Encoding {
         }
     }
 
+    fn configured(name: &str) -> Result<Option<Self>> {
+        Ok(match name.trim().to_ascii_lowercase().as_str() {
+            "utf-8" | "utf8" => Some(Self::Utf8),
+            "utf-16le" | "utf16le" => Some(Self::Utf16Le),
+            "utf-16be" | "utf16be" => Some(Self::Utf16Be),
+            "utf-16" | "utf16" => None,
+            "windows-1252" | "cp1252" => Some(Self::Windows1252),
+            _ => bail!("unknown encoding {name:?}; use UTF-8, UTF-16LE, UTF-16BE or Windows-1252"),
+        })
+    }
+
     fn detect(prefix: &[u8], explicit: Option<&str>) -> Result<(Self, usize)> {
         let bom = if prefix.starts_with(&[0xef, 0xbb, 0xbf]) {
             Some((Self::Utf8, 3))
@@ -66,16 +77,12 @@ impl Encoding {
         let Some(name) = explicit else {
             return Ok(bom.unwrap_or((Self::Utf8, 0)));
         };
-        let requested = match name.trim().to_ascii_lowercase().as_str() {
-            "utf-8" | "utf8" => Self::Utf8,
-            "utf-16le" | "utf16le" => Self::Utf16Le,
-            "utf-16be" | "utf16be" => Self::Utf16Be,
-            "utf-16" | "utf16" => match bom {
+        let requested = match Self::configured(name)? {
+            Some(encoding) => encoding,
+            None => match bom {
                 Some((encoding @ (Self::Utf16Le | Self::Utf16Be), _)) => encoding,
                 _ => bail!("UTF-16 requires a BOM or an explicit UTF-16LE/UTF-16BE encoding"),
             },
-            "windows-1252" | "cp1252" => Self::Windows1252,
-            _ => bail!("unknown encoding {name:?}; use UTF-8, UTF-16LE, UTF-16BE or Windows-1252"),
         };
         if let Some((detected, skipped)) = bom {
             if detected != requested {
@@ -90,6 +97,10 @@ impl Encoding {
             Ok((requested, 0))
         }
     }
+}
+
+pub fn validate_encoding(name: &str) -> Result<()> {
+    Encoding::configured(name).map(|_| ())
 }
 
 fn read_chunk(reader: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
@@ -184,11 +195,11 @@ impl Utf16Decoder {
             self.unit(to_unit([first, second]), out);
             remaining = rest;
         }
-        let mut pairs = remaining.chunks_exact(2);
-        for pair in &mut pairs {
-            self.unit(to_unit([pair[0], pair[1]]), out);
+        let (pairs, remainder) = remaining.as_chunks::<2>();
+        for &pair in pairs {
+            self.unit(to_unit(pair), out);
         }
-        self.half = pairs.remainder().first().copied();
+        self.half = remainder.first().copied();
     }
 
     fn unit(&mut self, unit: u16, out: &mut Vec<u8>) {

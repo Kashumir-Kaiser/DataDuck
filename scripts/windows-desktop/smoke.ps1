@@ -98,6 +98,14 @@ function Verify-Model($port,$operation) {
     throw ("The live model probe failed: " + (Get-Content -Raw $probeError))
 }
 
+function Test-ReportEdit([string]$root, [string]$text) {
+    $pages = Join-Path $root 'PriceSmoke.Report/definition/pages'
+    foreach ($visual in Get-ChildItem $pages -Recurse -File -Filter 'visual.json') {
+        if (Select-String -LiteralPath $visual.FullName -SimpleMatch $text -Quiet) { return $true }
+    }
+    return $false
+}
+
 $desktopProcess = $null
 $reopenedProcess = $null
 try {
@@ -109,21 +117,21 @@ try {
     # Make a report edit in Desktop so that the document and its model are dirty.
     if (-not (Invoke-DesktopButton $desktopProcess 'Text box')) { throw 'The Desktop Insert Text box command is unavailable.' }
     Start-Sleep -Seconds 1
-    if ($shell.AppActivate($desktopProcess.Id)) {
-        $shell.SendKeys('DataDuck Desktop acceptance')
-        $shell.SendKeys('{ESC}')
-    }
+    if (-not $shell.AppActivate($desktopProcess.Id)) { throw 'Could not activate Desktop to enter the report edit.' }
+    $editText = 'DataDuck Desktop acceptance ' + [guid]::NewGuid().ToString('N')
+    $shell.SendKeys($editText)
+    $shell.SendKeys('{ESC}')
     if (-not (Invoke-DesktopButton $desktopProcess 'Save')) { throw 'The Quick Access Save button is unavailable.' }
     $until = (Get-Date).AddMinutes(1)
     $persisted = $false
     while ((Get-Date) -lt $until) {
         $modelFiles = @(Get-ChildItem (Join-Path $project 'PriceSmoke.SemanticModel') -Recurse -File -Include *.tmdl,*.bim)
-        if ($modelFiles | Select-String -SimpleMatch 'Desktop acceptance rows' -List) { $persisted = $true; break }
+        if ((Test-ReportEdit $project $editText) -and ($modelFiles | Select-String -SimpleMatch 'Desktop acceptance rows' -List)) { $persisted = $true; break }
         Start-Sleep -Seconds 1
     }
     if (-not $persisted) {
         Write-Diagnostics $desktopProcess save
-        throw 'The Desktop Save command did not write the custom measure to the project.'
+        throw 'The Desktop Save command did not persist both the text box and custom measure.'
     }
     Write-Host 'Desktop persisted the edited model definition.'
 
@@ -136,6 +144,7 @@ try {
     $reopenedPort = Get-ReportPort $reopenedProcess
     if ($reopenedPort -eq $port) { throw 'Both Desktop sessions reported the same engine port.' }
     Verify-Model $reopenedPort verify
+    if (-not (Test-ReportEdit $copy $editText)) { throw 'The reopened report definition is missing the saved text box edit.' }
     Write-Host 'The edited project saved, reopened and returned the expected values.'
 } finally {
     if ($null -ne $reopenedProcess) { Write-Diagnostics $reopenedProcess final }

@@ -213,7 +213,7 @@ fn process_table(
     let InputTable { id, rules, saved } = input;
     let incoming = headers(&group)?;
     let updating = saved.is_some();
-    let table = saved.unwrap_or_else(|| Table {
+    let mut table = saved.unwrap_or_else(|| Table {
         id,
         name: group.name.clone(),
         fields: vec![],
@@ -248,8 +248,6 @@ fn process_table(
     };
     let inf = group.inference(fields.len(), order.as_deref())?;
     let kinds: Vec<_> = inf.kinds().collect();
-    let mut profiler = Profiler::new(&fields, inf, scratch)?;
-    profiler.enable_powerbi();
     let helpers = if updating {
         !table.axes.is_empty()
     } else {
@@ -259,17 +257,24 @@ fn process_table(
         table
             .fields
             .iter()
-            .map(|f| {
-                if matches!(f.kind, Type::Empty | Type::Text) {
-                    Type::Text
+            .zip(&kinds)
+            .map(|(field, &incoming)| {
+                if field.kind == Type::Empty && incoming == Type::Empty {
+                    Type::Empty
                 } else {
-                    f.kind
+                    field.fact_kind()
                 }
             })
             .collect()
     } else {
-        kinds
+        kinds.clone()
     };
+    // Validate refreshes against incoming evidence. When the saved conversion
+    // differs, replay private segments to summarize precisely the fact values.
+    let fact_inference =
+        (updating && writing_kinds != kinds).then(|| inf.clone().with_fact_kinds(&writing_kinds));
+    let mut profiler = Profiler::new(&fields, inf, scratch)?;
+    profiler.enable_powerbi();
     let mut plain = if helpers {
         None
     } else {
@@ -287,7 +292,21 @@ fn process_table(
     if let Some(w) = plain {
         w.finish()?;
     }
-    let profile = profiler.finish()?;
+    let mut profile = profiler.finish()?;
+    if updating {
+        profile
+            .columns
+            .try_for_each(|i, c| update_column(&mut table, i, c))?;
+    }
+    if let Some(inference) = fact_inference {
+        drop(profile);
+        let mut profiler = Profiler::new(&fields, inference, scratch)?;
+        profiler.enable_powerbi();
+        for part in &group.parts {
+            part.replay(order.as_deref(), |row| profiler.observe(row, &part.source))?;
+        }
+        profile = profiler.finish()?;
+    }
     let table = write_table(
         &group,
         table,
@@ -316,11 +335,9 @@ fn write_table(
     dest: &Path,
     writer: &mut SnapshotWriter,
 ) -> Result<Table> {
-    profile.columns.try_for_each(|i, c| {
+    profile.columns.try_for_each(|_, c| {
         writer.profile(&table.name, c, profile.rows)?;
-        if updating {
-            update_column(&mut table, i, c)?;
-        } else {
+        if !updating {
             table.fields.push(Field {
                 name: c.name.clone(),
                 key: header_key(&c.name),

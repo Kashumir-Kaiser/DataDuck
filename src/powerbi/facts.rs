@@ -417,17 +417,7 @@ impl<'a> FactWriter<'a> {
             .iter()
             .map(|a| LiveAxis::new(a.field, &a.spec))
             .collect::<Result<_>>()?;
-        let kinds = table
-            .fields
-            .iter()
-            .map(|f| {
-                if f.kind == Type::Empty {
-                    Type::Text
-                } else {
-                    f.kind
-                }
-            })
-            .collect();
+        let kinds = table.fields.iter().map(|f| f.fact_kind()).collect();
         Self::open(dir, &table.id, kinds, axes, pairs)
     }
     pub fn plain(dir: &Path, id: &str, kinds: &[Type]) -> Result<Self> {

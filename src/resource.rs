@@ -296,24 +296,6 @@ impl MemoryGuard {
             .unwrap_or_default()
     }
 }
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn quota_tracks_growth_and_releases_on_drop() {
-        let s = Scratch::new(None, 6).unwrap();
-        let mut a = s.create().unwrap();
-        a.write_all(b"abcd").unwrap();
-        a.seek(SeekFrom::Start(0)).unwrap();
-        a.write_all(b"00").unwrap();
-        let mut b = s.create().unwrap();
-        assert!(b.write_all(b"123").is_err());
-        drop(a);
-        b.write_all(b"12345").unwrap();
-        assert_eq!(s.peak(), 5);
-    }
-}
-
 /// Keep the file and its quota charge, releasing the OS handle between passes.
 pub struct Parked {
     path: tempfile::TempPath,
@@ -331,5 +313,23 @@ impl Parked {
 impl Drop for Parked {
     fn drop(&mut self) {
         self.scratch.0.usage.lock().unwrap().live -= self.len;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn quota_tracks_growth_and_releases_on_drop() {
+        let s = Scratch::new(None, 6).unwrap();
+        let mut a = s.create().unwrap();
+        a.write_all(b"abcd").unwrap();
+        a.seek(SeekFrom::Start(0)).unwrap();
+        a.write_all(b"00").unwrap();
+        let mut b = s.create().unwrap();
+        assert!(b.write_all(b"123").is_err());
+        drop(a);
+        b.write_all(b"12345").unwrap();
+        assert_eq!(s.peak(), 5);
     }
 }

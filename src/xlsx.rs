@@ -607,12 +607,9 @@ enum Format {
     ZeroPad(usize),
 }
 
-fn custom_format(code: &str) -> Format {
+fn section_format(code: &str, condition: &mut Option<(Comparison, f64)>) -> Format {
     if code.len() >= 2 && code.len() <= 64 && code.bytes().all(|c| c == b'0') {
         return Format::ZeroPad(code.len());
-    }
-    if code.contains(';') {
-        return Format::Numeric;
     }
     let mut tokens = String::new();
     let mut chars = code.chars();
@@ -630,6 +627,10 @@ fn custom_format(code: &str) -> Format {
             }
             '[' => {
                 let section: String = chars.by_ref().take_while(|&t| t != ']').collect();
+                if let Some(test) = Comparison::parse(&section) {
+                    *condition = Some(test);
+                    continue;
+                }
                 if !section.starts_with('$')
                     && !matches!(
                         section.to_ascii_lowercase().as_str(),
@@ -665,6 +666,102 @@ fn custom_format(code: &str) -> Format {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Comparison {
+    Lt,
+    Le,
+    Eq,
+    Ne,
+    Ge,
+    Gt,
+}
+impl Comparison {
+    fn parse(token: &str) -> Option<(Self, f64)> {
+        for (prefix, op) in [
+            ("<=", Self::Le),
+            (">=", Self::Ge),
+            ("<>", Self::Ne),
+            ("=", Self::Eq),
+            ("<", Self::Lt),
+            (">", Self::Gt),
+        ] {
+            if let Some(bound) = token.strip_prefix(prefix) {
+                return Some((op, bound.parse().ok()?));
+            }
+        }
+        None
+    }
+    fn matches(self, n: f64, bound: f64) -> bool {
+        match self {
+            Self::Lt => n < bound,
+            Self::Le => n <= bound,
+            Self::Eq => n == bound,
+            Self::Ne => n != bound,
+            Self::Ge => n >= bound,
+            Self::Gt => n > bound,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Section {
+    format: Format,
+    condition: Option<(Comparison, f64)>,
+}
+
+#[derive(Clone)]
+struct NumberFormat(Vec<Section>);
+
+impl NumberFormat {
+    fn select(&self, n: f64) -> Format {
+        let sections = &self.0;
+        if sections.iter().any(|s| s.condition.is_some()) {
+            return sections
+                .iter()
+                .find(|s| s.condition.is_none_or(|(op, bound)| op.matches(n, bound)))
+                .map_or(Format::Numeric, |s| s.format);
+        }
+        let index = if n < 0.0 && sections.len() >= 2 {
+            1
+        } else if n == 0.0 && sections.len() == 3 {
+            2
+        } else {
+            0
+        };
+        sections[index].format
+    }
+}
+
+fn custom_format(code: &str) -> NumberFormat {
+    let mut quoted = false;
+    let mut bracket = false;
+    let mut escaped = false;
+    let sections = code
+        .split(|ch| {
+            if escaped {
+                escaped = false;
+                return false;
+            }
+            match ch {
+                '\\' | '_' | '*' if !quoted && !bracket => escaped = true,
+                '"' if !bracket => quoted = !quoted,
+                '[' if !quoted => bracket = true,
+                ']' if !quoted => bracket = false,
+                ';' if !quoted && !bracket => return true,
+                _ => {}
+            }
+            false
+        })
+        .take(3)
+        .map(|s| {
+            let mut condition = None;
+            let format = section_format(s, &mut condition);
+            Section { format, condition }
+        })
+        .collect();
+    NumberFormat(sections)
+}
+
 fn format_id(id: u32) -> Format {
     match id {
         14..=17 => Format::Date,
@@ -674,7 +771,7 @@ fn format_id(id: u32) -> Format {
     }
 }
 
-fn styles(archive: &mut ZipArchive<File>, part: &str) -> Result<Vec<Format>> {
+fn styles(archive: &mut ZipArchive<File>, part: &str) -> Result<Vec<NumberFormat>> {
     let mut formats = HashMap::new();
     let mut xfs = vec![];
     let mut in_num = false;
@@ -710,7 +807,14 @@ fn styles(archive: &mut ZipArchive<File>, part: &str) -> Result<Vec<Format>> {
     })?;
     Ok(xfs
         .into_iter()
-        .map(|id| formats.get(&id).copied().unwrap_or_else(|| format_id(id)))
+        .map(|id| {
+            formats.get(&id).cloned().unwrap_or_else(|| {
+                NumberFormat(vec![Section {
+                    format: format_id(id),
+                    condition: None,
+                }])
+            })
+        })
         .collect())
 }
 
@@ -803,7 +907,7 @@ fn issue(row: u32, col: Option<usize>, code: &str, message: &str, raw: &str) -> 
 fn cook(
     cell: &RawCell,
     row: u32,
-    styles: &[Format],
+    styles: &[NumberFormat],
     strings: &mut Option<StringTable>,
     epoch: bool,
 ) -> Result<(Cell, Option<Issue>)> {
@@ -884,12 +988,12 @@ fn cook(
             if number.is_empty() {
                 return Ok(value(Kind::Auto, String::new()));
             }
-            if !number.parse::<f64>().is_ok_and(f64::is_finite) {
+            let Some(n) = number.parse::<f64>().ok().filter(|n| n.is_finite()) else {
                 return Ok(bad("invalid_number", "invalid Excel number"));
-            }
+            };
             let fmt = match &cell.style {
                 Some(s) => match s.parse::<usize>().ok().and_then(|idx| styles.get(idx)) {
-                    Some(f) => *f,
+                    Some(f) => f.select(n),
                     None if s == "0" && styles.is_empty() => Format::Numeric,
                     None => {
                         // Keep usable source data and surface the unresolvable presentation.
@@ -911,7 +1015,7 @@ fn cook(
                         ));
                     }
                 },
-                None => styles.first().copied().unwrap_or(Format::Numeric),
+                None => styles.first().map_or(Format::Numeric, |f| f.select(n)),
             };
             match fmt {
                 Format::Date | Format::DateTime | Format::Time => {
@@ -947,7 +1051,7 @@ fn cook(
 pub struct Workbook {
     archive: ZipArchive<File>,
     meta: Metadata,
-    formats: Vec<Format>,
+    formats: Vec<NumberFormat>,
     strings: Option<StringTable>,
     header_merges: Option<(usize, HeaderRanges)>,
 }
@@ -1538,6 +1642,18 @@ mod tests {
         assert_eq!(rows[0].cells[1].value, "  Group  ");
         assert_eq!(rows[0].cells[1].col, 1);
         assert!(rows[2].cells[1].value.is_empty());
+    }
+
+    #[test]
+    fn numeric_formats_select_by_sign_or_condition() {
+        let signs = custom_format("yyyy-mm-dd;0.00;hh:mm;@");
+        assert_eq!(signs.select(45_658.0), Format::Date);
+        assert_eq!(signs.select(-2.0), Format::Numeric);
+        assert_eq!(signs.select(0.0), Format::Time);
+        let condition = custom_format(r"[>=1]yyyy\;mm;[<0]0.00;hh:mm");
+        assert_eq!(condition.select(45_658.0), Format::Date);
+        assert_eq!(condition.select(-2.0), Format::Numeric);
+        assert_eq!(condition.select(0.25), Format::Time);
     }
 
     #[test]

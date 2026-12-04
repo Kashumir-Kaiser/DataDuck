@@ -103,6 +103,34 @@ const SOURCE_COLS: &[(&str, ImportType)] = &[
     ("Message", ImportType::Text),
 ];
 
+type ColumnSchema = &'static [(&'static str, ImportType)];
+const AUDIT_TABLES: &[(&str, &str, ColumnSchema)] = &[
+    (PROFILE, "profile", PROFILE_COLS),
+    (MISSING, "missing", MISSING_COLS),
+    (SOURCES, "sources", SOURCE_COLS),
+];
+const COORDINATES: &[(&str, &str, ImportType)] = &[
+    ("Source", "Source", ImportType::Text),
+    ("Source row", "Row", ImportType::Whole),
+];
+
+pub(crate) fn validate_model_size(contract: &Contract) -> Result<()> {
+    let audits: usize = AUDIT_TABLES
+        .iter()
+        .map(|(_, _, schema)| 1 + schema.len())
+        .sum();
+    let mut size = audits;
+    for table in &contract.tables {
+        let fact_columns = table.fields.len() + COORDINATES.len() + table.axes.len();
+        size += 1 + fact_columns + table.axes.len() * (1 + AXIS_COLS.len());
+        anyhow::ensure!(
+            size <= crate::powerbi::MODEL_LIMIT,
+            "project exceeds the Power BI model-wide limit of 16,000 columns and tables"
+        );
+    }
+    Ok(())
+}
+
 fn fixed_columns(cols: &[(&str, ImportType)]) -> Vec<Column> {
     cols.iter()
         .map(|(name, kind)| Column::new(name, *kind))
@@ -262,11 +290,12 @@ pub(super) fn write(dir: &Path, snapshot: &Path, c: &Contract, entities: &[Names
         ),
         Some("#,0"),
     );
-    for (name, id, schema, measures) in [
-        (PROFILE, "profile", PROFILE_COLS, accepted),
-        (MISSING, "missing", MISSING_COLS, String::new()),
-        (SOURCES, "sources", SOURCE_COLS, String::new()),
-    ] {
+    for &(name, id, schema) in AUDIT_TABLES {
+        let measures = if name == PROFILE {
+            std::mem::take(&mut accepted)
+        } else {
+            String::new()
+        };
         table_file(
             dir,
             &mut refs,
@@ -282,7 +311,7 @@ pub(super) fn write(dir: &Path, snapshot: &Path, c: &Contract, entities: &[Names
     }
     for (t, n) in c.tables.iter().zip(entities) {
         crate::resource::check_cancel()?;
-        let mut columns = Vec::with_capacity(t.fields.len() + 2 + t.axes.len());
+        let mut columns = Vec::with_capacity(t.fields.len() + COORDINATES.len() + t.axes.len());
         for (i, f) in t.fields.iter().enumerate() {
             let info = if f.utc {
                 " (UTC)"
@@ -299,14 +328,12 @@ pub(super) fn write(dir: &Path, snapshot: &Path, c: &Contract, entities: &[Names
                 description: Some(format!("{}{info}", f.name)),
             });
         }
-        columns.push(Column::new("Source", ImportType::Text));
-        columns.push(Column {
-            name: "Source row".into(),
-            source: "Row".into(),
-            kind: ImportType::Whole,
-            hidden: false,
-            description: None,
-        });
+        for &(name, source, kind) in COORDINATES {
+            columns.push(Column {
+                source: source.into(),
+                ..Column::new(name, kind)
+            });
+        }
         for axis in &t.axes {
             let i = axis.field;
             let key = format!("DD {}", facts::axis_header(i));

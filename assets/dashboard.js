@@ -51,8 +51,14 @@
     function pager(parent, page, pages, change, noun) {
         if (pages <= 1) return;
         const bar = el("div", undefined, "pager");
-        const prev = btn("Previous", () => change(page - 1));
-        const next = btn("Next", () => change(page + 1));
+        function move(target, direction) {
+            change(target);
+            const replacement = parent.querySelector(`[aria-label="${direction} ${noun}"]`);
+            const other = direction === "Next" ? "Previous" : "Next";
+            (replacement?.disabled ? parent.querySelector(`[aria-label="${other} ${noun}"]`) : replacement)?.focus();
+        }
+        const prev = btn("Previous", () => move(page - 1, "Previous"));
+        const next = btn("Next", () => move(page + 1, "Next"));
         prev.setAttribute("aria-label", "Previous " + noun);
         next.setAttribute("aria-label", "Next " + noun);
         prev.disabled = page === 0;
@@ -211,7 +217,12 @@
         columns.forEach((col,i) => { if (col.name.toLocaleLowerCase().includes(search)) indices.push(i); });
         const size = 35, count = Math.ceil(indices.length / size);
         indices.slice(columnPage * size, (columnPage + 1) * size).forEach(i => {
-            const col = columns[i], link = btn(undefined, () => { colIndex = i; renderColumns(); renderDetail(); }, "col");
+            const col = columns[i], link = btn(undefined, () => {
+                box.querySelector('[aria-pressed="true"]')?.setAttribute("aria-pressed", "false");
+                colIndex = i;
+                link.setAttribute("aria-pressed", "true");
+                renderDetail();
+            }, "col");
             link.setAttribute("aria-pressed", String(colIndex === i));
             link.append(el("span", label(col.name)), el("span", col.kind, "quiet"));
             box.append(link);
@@ -224,27 +235,35 @@
         const t = active(), box = $("sample");
         box.replaceChildren();
         const samples = t.profile.sample || [];
-        $("sample-count").textContent = `${number(samples.length)} shown from ${number(t.rows)} accepted rows`;
+        const query = $("sample-search").value.trim().toLocaleLowerCase();
+        const matches = query ? samples.filter(r => [r.source, r.row, ...r.values]
+            .some(v => v != null && String(v).toLocaleLowerCase().includes(query))) : samples;
+        const perRow = 15, start = rowPage * perRow, stop = Math.min(start + perRow, matches.length);
+        const range = matches.length ? `${number(start + 1)}–${number(stop)}` : "0";
+        $("sample-count").textContent = `${range} of ${number(matches.length)} matching sample rows · ${number(t.rows)} accepted rows`;
+        $("sample-search").disabled = !samples.length;
         if (t.sample_omitted) { box.append(el("p", "The report size limit excluded this table’s sample.", "notice")); return; }
         if (!samples.length) { box.append(el("p", "No sample rows are available.", "sub")); return; }
+        if (!matches.length) { box.append(el("p", "No matching sample rows.", "sub")); return; }
         const fields = t.profile.columns;
         const cols = Math.min(fields.length, Math.max(...samples.map(row => row.values.length)));
-        const perRow = 15, perCol = 10, begin = fieldsPage * perCol, end = Math.min(cols, begin + perCol);
+        const perCol = 10, begin = fieldsPage * perCol, end = Math.min(cols, begin + perCol);
         if (cols < fields.length) box.append(el("p", `Sample includes the first ${number(cols)} of ${number(fields.length)} columns.`, "sub"));
         const names = fields.slice(begin, end).map(c => c.name);
-        const rows = samples.slice(rowPage * perRow, (rowPage + 1) * perRow).map(r => [
+        const rows = matches.slice(start, stop).map(r => [
             r.source, number(r.row), ...Array.from({length: end-begin}, (_,i) => r.values[begin+i] ?? null)
         ]);
         box.append(grid(["Source", "Source row", ...names], rows));
-        pager(box, rowPage, Math.ceil(samples.length/perRow), p => renderSample(p,fieldsPage), "Row pages");
+        pager(box, rowPage, Math.ceil(matches.length/perRow), p => renderSample(p,fieldsPage), "Row pages");
         pager(box, fieldsPage, Math.ceil(cols/perCol), p => renderSample(rowPage,p), "Column pages");
     }
+    $("sample-search").addEventListener("input", () => renderSample());
     function chooseTable() {
         closeChart();
         if (active()) delete active().profile;
         tableIndex = Number($("tables").value);
         if (active()) active().profile = JSON.parse($(active().profile_id).textContent);
-        colIndex = 0; columnPage = 0; $("column-search").value = "";
+        colIndex = 0; columnPage = 0; $("column-search").value = ""; $("sample-search").value = "";
         const t = active();
         $("table-summary").textContent = t ? `${number(t.rows)} rows · ${number(t.columns)} columns` : "No tables were accepted. See the source audit for details.";
         if (t?.clean_file) $("table-summary").textContent += " · Clean export: " + t.clean_file;

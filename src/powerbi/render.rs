@@ -1,5 +1,6 @@
 //! Offline renderer for the native PBIR report and the TMDL import model.
 mod model;
+pub(super) use model::validate_model_size;
 mod report;
 
 use super::{Aggregate, Contract, Table};
@@ -127,15 +128,13 @@ fn names(table: &Table, number: usize, used: &mut HashSet<String>) -> Names {
 
 pub fn render(stage: &Path, name: &str, snapshot: &Path, c: &Contract) -> Result<()> {
     ensure!(c.template_version == 1, "unknown Power BI template version");
-    let mut budget = 3 + 11 + 4 + 7; // three audit tables and their columns
+    validate_model_size(c)?;
     let mut used: HashSet<_> = [PROFILE, MISSING, SOURCES]
         .map(str::to_lowercase)
         .into_iter()
         .collect();
     let mut entities = Vec::new();
     for (i, t) in c.tables.iter().enumerate() {
-        budget += 1 + t.fields.len() + 2 + t.axes.len() * 6; // lookup table + four attributes + fact foreign key
-        ensure!(budget<=16_000,"Power BI model requires more than 16,000 columns plus tables; select fewer input columns");
         for ch in &t.charts {
             ensure!(
                 t.axes.iter().any(|a| a.field == ch.axis) && ch.axis < t.fields.len(),

@@ -164,27 +164,48 @@ fn sorted_labels(mut files: Vec<Input>) -> Result<Vec<Input>> {
         return Ok(files);
     }
 
-    // Identical explicit basenames across directories require a common relative root.
-    let mut common = files.first().and_then(|f| f.path.parent());
-    for file in &files {
-        while let Some(p) = common {
-            if file.path.starts_with(p) {
-                break;
-            }
-            common = p.parent();
+    // Preserve recipe and audit labels for unique inputs. Only colliding groups
+    // need a common root, independent of any unrelated selected paths.
+    let mut occupied: std::collections::BTreeSet<String> = files
+        .chunk_by(|a, b| a.label == b.label)
+        .filter(|group| group.len() == 1)
+        .map(|group| group[0].label.clone())
+        .collect();
+    let mut index = 0;
+    for group in files.chunk_by_mut(|a, b| a.label == b.label) {
+        if group.len() == 1 {
+            continue;
         }
-    }
-    let root = common.map(Path::to_path_buf);
-    for (i, f) in files.iter_mut().enumerate() {
-        f.label = if let Some(parent) = &root {
-            f.path
-                .strip_prefix(parent)?
-                .to_string_lossy()
-                .replace('\\', "/")
-        } else {
-            // Separate Windows volumes have no common ancestor.
-            format!("[input-{:05}]/{}", i + 1, f.label)
-        };
+        let mut root = group[0].path.parent();
+        for input in group.iter().skip(1) {
+            while let Some(parent) = root {
+                if input.path.starts_with(parent) {
+                    break;
+                }
+                root = parent.parent();
+            }
+        }
+        let root = root.map(Path::to_owned);
+        let mut group_labels = std::collections::BTreeSet::new();
+        for input in group {
+            index += 1;
+            let mut label = match &root {
+                Some(root) => input
+                    .path
+                    .strip_prefix(root)?
+                    .to_string_lossy()
+                    .replace('\\', "/"),
+                None => format!("[input-{index:05}]/{}", input.label),
+            };
+            ensure!(
+                group_labels.insert(label.clone()),
+                "input file names collide when represented as Unicode; use distinct file names"
+            );
+            while !occupied.insert(label.clone()) {
+                label = format!("[input-{index:05}]/{label}");
+            }
+            input.label = label;
+        }
     }
     files.sort_unstable_by(|a, b| a.label.cmp(&b.label).then(a.path.cmp(&b.path)));
     ensure!(

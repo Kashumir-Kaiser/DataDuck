@@ -11,6 +11,8 @@ pub(crate) use pipeline::{run, Command};
 use crate::profile::{CalendarSpec, HistogramSpec, ImportType, Type};
 use serde::{Deserialize, Serialize};
 
+const MODEL_LIMIT: usize = 16_000;
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Contract {
     pub version: u32,
@@ -33,6 +35,15 @@ pub struct Field {
     pub import: ImportType,
     #[serde(default)]
     pub utc: bool,
+}
+impl Field {
+    pub fn fact_kind(&self) -> Type {
+        if self.kind == Type::Empty {
+            Type::Text
+        } else {
+            self.kind
+        }
+    }
 }
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Axis {

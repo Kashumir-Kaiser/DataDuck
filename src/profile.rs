@@ -233,6 +233,12 @@ impl Temporal {
             .ok()?;
         Some(Self { dt, form: 1 })
     }
+    fn label_for(&self, kind: Type) -> String {
+        if kind == Type::Datetime && self.form == 0 {
+            return self.dt.format("%Y-%m-%dT%H:%M:%S").to_string();
+        }
+        self.label()
+    }
     fn label(&self) -> String {
         match self.form {
             0 => self.dt.date().to_string(),
@@ -285,6 +291,7 @@ fn promote(a: Type, b: Type) -> Type {
     match (a, b) {
         (Empty, x) | (x, Empty) => x,
         (Integer, Decimal) | (Decimal, Integer) => Decimal,
+        (Date, Datetime) | (Datetime, Date) => Datetime,
         (x, y) if x == y => x,
         _ => Text,
     }
@@ -294,6 +301,8 @@ struct ColumnType {
     kind: Type,
     numbers: Option<(Decimal, Decimal)>,
     dates: Option<(Temporal, Temporal)>,
+    has_date_only: bool,
+    has_zoned: bool,
 }
 fn extend_range<T: Ord + Clone>(range: &mut Option<(T, T)>, value: &T) {
     match range {
@@ -309,6 +318,20 @@ fn extend_range<T: Ord + Clone>(range: &mut Option<(T, T)>, value: &T) {
     }
 }
 impl ColumnType {
+    fn promote(&mut self, kind: Type, date_only: bool, zoned: bool) {
+        self.has_date_only |= date_only;
+        self.has_zoned |= zoned;
+        self.kind = if self.has_date_only && self.has_zoned {
+            // A date can become local midnight, but has no UTC offset.
+            Type::Text
+        } else {
+            promote(self.kind, kind)
+        };
+        if self.kind == Type::Text {
+            self.numbers = None;
+            self.dates = None;
+        }
+    }
     fn ingest(&mut self, v: Value) {
         let kind = match &v {
             Value::Text => Type::Text,
@@ -318,10 +341,12 @@ impl ColumnType {
             Value::Date(d) if d.form == 0 => Type::Date,
             Value::Date(_) => Type::Datetime,
         };
-        self.kind = promote(self.kind, kind);
+        self.promote(
+            kind,
+            kind == Type::Date,
+            matches!(&v, Value::Date(d) if d.form == 2),
+        );
         if self.kind == Type::Text {
-            self.numbers = None;
-            self.dates = None;
             return;
         }
         match v {
@@ -343,6 +368,16 @@ impl Inference {
     }
     pub fn kinds(&self) -> impl Iterator<Item = Type> + '_ {
         self.types.iter().map(|c| c.kind)
+    }
+    pub fn with_fact_kinds(mut self, kinds: &[Type]) -> Self {
+        for (col, &kind) in self.types.iter_mut().zip(kinds) {
+            col.kind = kind;
+            if kind == Type::Text {
+                col.numbers = None;
+                col.dates = None;
+            }
+        }
+        self
     }
     pub fn observe(&mut self, row: &Row) -> Result<()> {
         for c in &row.cells {
@@ -374,10 +409,8 @@ impl Inference {
                 .types
                 .get_mut(dst)
                 .context("invalid inference mapping")?;
-            a.kind = promote(a.kind, b.kind);
+            a.promote(b.kind, b.has_date_only, b.has_zoned);
             if a.kind == Type::Text {
-                a.numbers = None;
-                a.dates = None;
                 continue;
             }
             if let Some((lo, hi)) = &b.numbers {
@@ -862,8 +895,8 @@ impl Reduction {
             number = Some(hist);
         }
         if let Some((lo, hi)) = ty.dates {
-            col.min = Some(lo.label());
-            col.max = Some(hi.label());
+            col.min = Some(lo.label_for(ty.kind));
+            col.max = Some(hi.label_for(ty.kind));
             let calendar = CalendarSpec::new(lo.dt.date(), hi.dt.date());
             for i in (calendar.first..=calendar.last).step_by(calendar.stride as usize) {
                 col.bins.push(Bin {

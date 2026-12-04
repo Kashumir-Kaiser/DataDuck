@@ -213,22 +213,71 @@ impl Audit<'_> {
         Ok(())
     }
 }
+#[derive(Default)]
+struct HeaderProbe {
+    rows: Vec<Row>,
+    bytes: usize,
+    ready: bool,
+}
+
+impl HeaderProbe {
+    fn push(&mut self, row: Row, rule: &SourceRule) -> Result<Option<Issue>> {
+        let last_header = rule.header_rows.last().copied();
+        let selected_header = rule.header_rows.binary_search(&row.number).is_ok();
+        let before_data = row.number < rule.data_start_row.unwrap_or(1);
+        let skipped = if selected_header {
+            None
+        } else if last_header.is_some_and(|last| row.number < last)
+            || (before_data && (rule.headerless || self.rows.len() >= 2))
+        {
+            Some(("preamble", "before configured data or header"))
+        } else if rule.data_end_row.is_some_and(|end| row.number > end) {
+            self.ready = true;
+            Some(("outside_range", "after last configured data row"))
+        } else if row.cells.iter().all(|c| c.value.trim().is_empty()) {
+            Some(("blank_row", "empty row"))
+        } else {
+            None
+        };
+        if let Some((code, message)) = skipped {
+            return Ok(Some(Issue {
+                row: row.number,
+                line_start: row.line_start,
+                line_end: row.line_end,
+                code: code.into(),
+                message: message.into(),
+                ..Default::default()
+            }));
+        }
+        self.bytes += row_bytes(&row);
+        self.ready = if let Some(last) = last_header {
+            ensure!(
+                self.bytes <= 16 << 20,
+                "configured header rows exceed 16 MiB"
+            );
+            row.number >= last
+        } else {
+            !before_data && (self.rows.len() + 1 >= 32 || self.bytes >= 2 << 20)
+        };
+        self.rows.push(row);
+        Ok(None)
+    }
+}
 struct Capture<'a> {
     rule: &'a SourceRule,
     audit: Audit<'a>,
-    probe: Vec<Row>,
-    probe_bytes: usize,
+    probe: HeaderProbe,
     layout: Option<Layout>,
     inference: Option<Inference>,
     writer: BufWriter<ScratchFile>,
 }
 impl Capture<'_> {
     fn initialize(&mut self) -> Result<()> {
-        let layout = layout::detect(&self.probe, self.rule)?;
+        let layout = layout::detect(&self.probe.rows, self.rule)?;
         self.audit.source.layout = layout.description.clone();
         self.inference = Some(Inference::new(layout.headers.len()));
         self.layout = Some(layout);
-        for r in std::mem::take(&mut self.probe) {
+        for r in std::mem::take(&mut self.probe.rows) {
             self.accept(r)?;
         }
         Ok(())
@@ -250,7 +299,9 @@ impl Capture<'_> {
         resource::check_cancel()?;
         let r = match event {
             Event::Issue(e) => {
-                self.audit.add(e)?;
+                if self.rule.includes_issue(&e) {
+                    self.audit.add(e)?;
+                }
                 return Ok(true);
             }
             Event::Row(r) => r,
@@ -259,50 +310,10 @@ impl Capture<'_> {
             self.accept(r)?;
             return Ok(true);
         }
-        let headers = &self.rule.header_rows;
-        if let Some(last) = headers.last() {
-            if r.number <= *last && headers.binary_search(&r.number).is_err() {
-                self.audit.add(Issue {
-                    row: r.number,
-                    line_start: r.line_start,
-                    line_end: r.line_end,
-                    code: "preamble".into(),
-                    message: "before configured header".into(),
-                    ..Default::default()
-                })?;
-                return Ok(true);
-            }
-            self.probe_bytes += row_bytes(&r);
-            ensure!(
-                self.probe_bytes <= 16 << 20,
-                "configured header rows exceed 16 MiB"
-            );
-            let ready = r.number >= *last;
-            self.probe.push(r);
-            if ready {
-                self.initialize()?;
-            }
-            return Ok(true);
+        if let Some(issue) = self.probe.push(r, self.rule)? {
+            self.audit.add(issue)?;
         }
-        if !self.rule.headerless
-            && r.cells
-                .iter()
-                .all(|c| c.kind == Kind::Missing || c.value.trim().is_empty())
-            && self.probe.is_empty()
-        {
-            self.audit.add(Issue {
-                row: r.number,
-                line_start: r.line_start,
-                line_end: r.line_end,
-                code: "blank_row".into(),
-                message: "empty row before header".into(),
-                ..Default::default()
-            })?;
-            return Ok(true);
-        }
-        self.probe_bytes += row_bytes(&r);
-        self.probe.push(r);
-        if self.probe.len() >= 32 || self.probe_bytes >= 2 << 20 {
+        if self.probe.ready {
             self.initialize()?;
         }
         Ok(true)
@@ -383,8 +394,7 @@ impl Dataset {
                 scratch,
                 log: issues.is_some(),
             },
-            probe: Vec::new(),
-            probe_bytes: 0,
+            probe: HeaderProbe::default(),
             layout: None,
             inference: None,
             writer: BufWriter::with_capacity(256 << 10, scratch.create()?),
@@ -549,82 +559,71 @@ fn effective_rule(
     Ok(r)
 }
 
+fn preview_rows(
+    rule: &SourceRule,
+    label: &str,
+    limit: u32,
+    read: impl FnOnce(&mut dyn FnMut(Event) -> Result<bool>) -> Result<()>,
+) -> Result<()> {
+    let mut probe = HeaderProbe::default();
+    let mut shown = 0;
+    read(&mut |ev| {
+        match ev {
+            Event::Issue(e) => println!("  row {} [{}] {}", e.row, e.code, e.message),
+            Event::Row(row) => {
+                if shown < limit {
+                    let values: Vec<_> = row
+                        .cells
+                        .iter()
+                        .take(20)
+                        .map(|c| {
+                            let value = c.value.chars().take(100).collect::<String>();
+                            format!("{}={value:?}", c.col + 1)
+                        })
+                        .collect();
+                    println!("  {:>7}  {}", row.number, values.join("  "));
+                    shown += 1;
+                }
+                if !probe.ready {
+                    probe.push(row, rule)?;
+                }
+                if shown >= limit && probe.ready {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    })?;
+    let suggested = match layout::detect(&probe.rows, rule) {
+        Ok(l) => {
+            println!("  {}\n  Columns: {}", l.description, l.headers.join(" | "));
+            l.header_coordinates().to_vec()
+        }
+        Err(e) => {
+            println!("  Header needs a recipe: {e:#}");
+            vec![probe.rows.first().map_or(1, |r| r.number)]
+        }
+    };
+    println!(
+        "  Example override:\n    [[source]]\n    path = {:?}",
+        label
+    );
+    if let Some(sheet) = &rule.sheet {
+        println!("    sheet = {sheet:?}");
+    }
+    if suggested.is_empty() {
+        println!("    headerless = true")
+    } else {
+        println!("    header_rows = {suggested:?}")
+    };
+    Ok(())
+}
+
 fn inspect(o: Inspect) -> Result<()> {
     let cfg = config(&o.common)?;
     let s = scratch(&o.common, &cfg)?;
     let f = o.input.canonicalize()?;
     let label = basename(&f);
-    let preview = |rule: &SourceRule,
-                   read: &mut dyn FnMut(&mut dyn FnMut(Event) -> Result<bool>) -> Result<()>|
-     -> Result<()> {
-        let mut probe = Vec::new();
-        let mut size = 0usize;
-        let mut shown = 0;
-        let needed = rule.header_rows.last().copied().unwrap_or(0);
-        read(&mut |ev| {
-            match ev {
-                Event::Issue(e) => println!("  row {} [{}] {}", e.row, e.code, e.message),
-                Event::Row(row) => {
-                    if shown < o.rows {
-                        let values: Vec<_> = row
-                            .cells
-                            .iter()
-                            .take(20)
-                            .map(|c| {
-                                let value = c.value.chars().take(100).collect::<String>();
-                                format!("{}={value:?}", c.col + 1)
-                            })
-                            .collect();
-                        println!("  {:>7}  {}", row.number, values.join("  "));
-                        shown += 1;
-                    }
-                    let number = row.number;
-                    let take = if needed > 0 {
-                        rule.header_rows.contains(&number)
-                    } else {
-                        probe.len() < 32
-                            && size < 2 << 20
-                            && row.cells.iter().any(|c| !c.value.trim().is_empty())
-                    };
-                    if take {
-                        size += row_bytes(&row);
-                        ensure!(size <= 32 << 20, "inspection headers too large");
-                        probe.push(row);
-                    }
-                    if shown >= o.rows
-                        && number >= needed
-                        && (needed > 0 || probe.len() >= 32 || size >= 2 << 20)
-                    {
-                        return Ok(false);
-                    }
-                }
-            }
-            Ok(true)
-        })?;
-        let suggested = match layout::detect(&probe, rule) {
-            Ok(l) => {
-                println!("  {}\n  Columns: {}", l.description, l.headers.join(" | "));
-                l.header_coordinates().to_vec()
-            }
-            Err(e) => {
-                println!("  Header needs a recipe: {e:#}");
-                vec![probe.first().map_or(1, |r| r.number)]
-            }
-        };
-        println!(
-            "  Example override:\n    [[source]]\n    path = {:?}",
-            label
-        );
-        if let Some(sheet) = &rule.sheet {
-            println!("    sheet = {sheet:?}");
-        }
-        if suggested.is_empty() {
-            println!("    headerless = true")
-        } else {
-            println!("    header_rows = {suggested:?}")
-        };
-        Ok(())
-    };
     if extension(&f) == "xlsx" {
         let mut w = xlsx::Workbook::open(&f, &s)?;
         if let Some(name) = &o.sheet {
@@ -646,7 +645,7 @@ fn inspect(o: Inspect) -> Result<()> {
                 cfg.rule_for(&label, Some(&name)).context(InvalidSettings)?,
             )?;
             rule.sheet = Some(name);
-            preview(&rule, &mut |cb| w.read(i, cb))?;
+            preview_rows(&rule, &label, o.rows, |cb| w.read(i, cb))?;
         }
     } else {
         ensure!(
@@ -659,7 +658,7 @@ fn inspect(o: Inspect) -> Result<()> {
             .context(InvalidSettings)?
             .unwrap_or(&default);
         println!("File {label}");
-        preview(rule, &mut |cb| {
+        preview_rows(rule, &label, o.rows, |cb| {
             read_text(File::open(&f)?, &f, rule, cb)?;
             Ok(())
         })?;
@@ -719,7 +718,12 @@ impl OutputPaths {
         }
         for p in paths {
             ensure!(
-                !files.iter().any(|f| same_dest(p, &f.path)),
+                !files.iter().any(|f| same_dest(p, &f.path))
+                    && !o
+                        .common
+                        .config
+                        .as_ref()
+                        .is_some_and(|config| same_dest(p, config)),
                 "output overlaps input: {}",
                 p.display()
             );

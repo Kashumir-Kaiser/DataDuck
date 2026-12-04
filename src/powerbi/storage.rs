@@ -1,5 +1,5 @@
 //! Stage a new Power BI project or one immutable data snapshot on its destination volume.
-use super::{facts, render, Contract};
+use super::{facts, render, Contract, MODEL_LIMIT};
 use crate::naming::valid_project_name;
 use crate::resource::{check_cancel, FREE_RESERVE};
 use anyhow::{bail, ensure, Context, Result};
@@ -12,7 +12,6 @@ use std::path::{Path, PathBuf};
 use tempfile::{NamedTempFile, TempDir};
 
 const CONTRACT_LIMIT: u64 = 64 << 20;
-const MODEL_LIMIT: usize = 16_000;
 const IO_BYTES: usize = 256 << 10;
 const MARKER: &str = ".dataduck-export";
 const INITIAL: &str = "initial-snapshot.txt";
@@ -393,7 +392,7 @@ fn validate_contract(contract: &Contract) -> Result<()> {
         "empty DataDuck Power BI contract"
     );
     let mut ids = HashSet::new();
-    let mut model_size = 3 + 11 + 4 + 7; // Three audit tables and their fields.
+    render::validate_model_size(contract)?;
     for table in &contract.tables {
         ensure!(
             table.id.strip_prefix("t_").is_some_and(valid_digest) && ids.insert(&table.id),
@@ -404,12 +403,6 @@ fn validate_contract(contract: &Contract) -> Result<()> {
             !table.fields.is_empty(),
             "empty contract table: {}",
             table.name
-        );
-        // Count every fact table, fact field, source coordinates, axis key and axis table.
-        model_size += 1 + table.fields.len() + 2 + table.axes.len() * 6;
-        ensure!(
-            model_size <= MODEL_LIMIT,
-            "project exceeds the Power BI model-wide limit of 16,000 columns and tables"
         );
         let mut keys = HashSet::new();
         for f in &table.fields {
@@ -594,6 +587,27 @@ mod tests {
                 charts: vec![],
             }],
         })
+    }
+
+    #[test]
+    fn model_object_limit_includes_audits_coordinates_and_axes() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let stage = Stage::open(&root.path().join("Limit"), false, None)?;
+        let mut contract = fixture(&stage)?;
+        let field = contract.tables[0].fields[0].clone();
+        contract.tables[0].axes.push(crate::powerbi::Axis {
+            field: 0,
+            spec: crate::powerbi::AxisSpec::Years,
+        });
+        // 25 audit objects, a fact table, two source coordinates, six axis objects.
+        for size in [15_999, 16_000, 16_001] {
+            contract.tables[0].fields.resize(size - 34, field.clone());
+            assert_eq!(
+                render::validate_model_size(&contract).is_ok(),
+                size <= 16_000
+            );
+        }
+        Ok(())
     }
 
     #[test]
