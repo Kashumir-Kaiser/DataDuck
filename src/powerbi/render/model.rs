@@ -114,19 +114,33 @@ const COORDINATES: &[(&str, &str, ImportType)] = &[
     ("Source row", "Row", ImportType::Whole),
 ];
 
-pub(crate) fn validate_model_size(contract: &Contract) -> Result<()> {
-    let audits: usize = AUDIT_TABLES
-        .iter()
-        .map(|(_, _, schema)| 1 + schema.len())
-        .sum();
-    let mut size = audits;
-    for table in &contract.tables {
-        let fact_columns = table.fields.len() + COORDINATES.len() + table.axes.len();
-        size += 1 + fact_columns + table.axes.len() * (1 + AXIS_COLS.len());
+pub(crate) struct ModelSize(usize);
+
+impl ModelSize {
+    pub fn new() -> Self {
+        Self(
+            AUDIT_TABLES
+                .iter()
+                .map(|(_, _, schema)| 1 + schema.len())
+                .sum(),
+        )
+    }
+
+    pub fn add_table(&mut self, fields: usize, axes: usize) -> Result<()> {
+        let fact_columns = fields + COORDINATES.len() + axes;
+        self.0 += 1 + fact_columns + axes * (1 + AXIS_COLS.len());
         anyhow::ensure!(
-            size <= crate::powerbi::MODEL_LIMIT,
+            self.0 <= crate::powerbi::MODEL_LIMIT,
             "project exceeds the Power BI model-wide limit of 16,000 columns and tables"
         );
+        Ok(())
+    }
+}
+
+pub(crate) fn validate_model_size(contract: &Contract) -> Result<()> {
+    let mut size = ModelSize::new();
+    for table in &contract.tables {
+        size.add_table(table.fields.len(), table.axes.len())?;
     }
     Ok(())
 }

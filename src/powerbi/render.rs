@@ -1,12 +1,13 @@
 //! Offline renderer for the native PBIR report and the TMDL import model.
 mod model;
 pub(super) use model::validate_model_size;
+pub(crate) use model::ModelSize;
 mod report;
 
 use super::{Aggregate, Contract, Table};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{hash_map::Entry, HashMap};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -82,7 +83,7 @@ fn aggregate_name(a: Aggregate) -> &'static str {
 }
 // Use readable captions for fields and keep the physical partition headers independent.
 // Reserve our namespace for globally unique measures, surrogate keys, and lookups.
-fn alias(name: &str, used: &mut HashSet<String>) -> String {
+fn alias(name: &str, used: &mut HashMap<String, usize>) -> String {
     let base: String = name
         .chars()
         .take(72)
@@ -103,17 +104,28 @@ fn alias(name: &str, used: &mut HashSet<String>) -> String {
     } else {
         base.to_owned()
     };
-    let mut candidate = base.clone();
-    let mut n = 2;
-    while !used.insert(candidate.to_lowercase()) {
-        candidate = format!("{base} ({n})");
-        n += 1;
+    // Each occupied caption remembers where to resume its own suffix sequence.
+    let key = base.to_lowercase();
+    let mut suffix = match used.entry(key.clone()) {
+        Entry::Vacant(slot) => {
+            slot.insert(2);
+            return base;
+        }
+        Entry::Occupied(slot) => *slot.get(),
+    };
+    loop {
+        let candidate = format!("{base} ({suffix})");
+        suffix += 1;
+        if let Entry::Vacant(slot) = used.entry(candidate.to_lowercase()) {
+            slot.insert(2);
+            used.insert(key, suffix);
+            return candidate;
+        }
     }
-    candidate
 }
-fn names(table: &Table, number: usize, used: &mut HashSet<String>) -> Names {
+fn names(table: &Table, number: usize, used: &mut HashMap<String, usize>) -> Names {
     let fact = alias(&table.name, used);
-    let mut columns = HashSet::from(["source".to_owned(), "source row".to_owned()]);
+    let mut columns = HashMap::from([("source".to_owned(), 2), ("source row".to_owned(), 2)]);
     let fields = table
         .fields
         .iter()
@@ -129,8 +141,8 @@ fn names(table: &Table, number: usize, used: &mut HashSet<String>) -> Names {
 pub fn render(stage: &Path, name: &str, snapshot: &Path, c: &Contract) -> Result<()> {
     ensure!(c.template_version == 1, "unknown Power BI template version");
     validate_model_size(c)?;
-    let mut used: HashSet<_> = [PROFILE, MISSING, SOURCES]
-        .map(str::to_lowercase)
+    let mut used: HashMap<_, _> = [PROFILE, MISSING, SOURCES]
+        .map(|name| (name.to_lowercase(), 2))
         .into_iter()
         .collect();
     let mut entities = Vec::new();
@@ -180,4 +192,33 @@ pub fn render(stage: &Path, name: &str, snapshot: &Path, c: &Contract) -> Result
     )?;
     model::write(&model.join("definition"), snapshot, c, &entities)?;
     report::write(&report, c, &entities)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn captions_keep_the_first_available_case_insensitive_suffix() {
+        let prefix = "a".repeat(72);
+        let mut used = HashMap::new();
+        for i in 1..=8192 {
+            let actual = alias(&format!("{prefix}-{i}"), &mut used);
+            let expected = if i == 1 {
+                prefix.clone()
+            } else {
+                format!("{prefix} ({i})")
+            };
+            assert_eq!(actual, expected);
+        }
+        for (input, expected) in [
+            ("Cost (2)", "Cost (2)"),
+            ("Cost", "Cost"),
+            ("cost", "cost (3)"),
+            ("Cost (3)", "Cost (3) (2)"),
+            ("COST", "COST (4)"),
+        ] {
+            assert_eq!(alias(input, &mut used), expected);
+        }
+    }
 }

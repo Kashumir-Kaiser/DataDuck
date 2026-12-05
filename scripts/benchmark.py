@@ -12,6 +12,7 @@ The full matrix is serial to leave memory and scratch space available to the CLI
 
 import argparse
 import base64
+from concurrent.futures import ThreadPoolExecutor, wait
 import ctypes
 import json
 import math
@@ -185,30 +186,40 @@ def directory_bytes(folder):
     return size
 
 
+def wait_for_completion(child):
+    """Timestamp process exit independently of the periodic filesystem and memory samples."""
+    if os.name == 'nt':
+        child.wait()
+        return time.monotonic(), 0
+    _, status, usage = os.wait4(child.pid, 0)
+    finished = time.monotonic()
+    child.returncode = os.waitstatus_to_exitcode(status)
+    return finished, usage.ru_maxrss * (1 if sys.platform == 'darwin' else 1024)
+
+
 def measured_run(command, logfile, scratch):
-    started = time.monotonic()
     peak_rss = peak_scratch = peak_commit = 0
-    with logfile.open('w', encoding='utf-8') as log, subprocess.Popen(command, stdout=log, stderr=log) as child:
-        monitor = WindowsMemory(child.pid) if os.name == 'nt' else None
-        try:
-            while True:
-                peak_scratch = max(peak_scratch, directory_bytes(scratch))
+    with logfile.open('w', encoding='utf-8') as log:
+        started = time.monotonic()
+        with subprocess.Popen(command, stdout=log, stderr=log) as child, ThreadPoolExecutor(max_workers=1) as executor:
+            completion = executor.submit(wait_for_completion, child)
+            monitor = WindowsMemory(child.pid) if os.name == 'nt' else None
+            try:
+                while True:
+                    finished_sampling = completion.done()
+                    if monitor:
+                        rss, commit = monitor.read()
+                        peak_rss, peak_commit = max(peak_rss, rss), max(peak_commit, commit)
+                    peak_scratch = max(peak_scratch, directory_bytes(scratch))
+                    if finished_sampling:
+                        break
+                    wait([completion], timeout=0.05)
+                finished, final_rss = completion.result()
+                peak_rss = max(peak_rss, final_rss)
+            finally:
                 if monitor:
-                    rss, commit = monitor.read()
-                    peak_rss, peak_commit = max(peak_rss, rss), max(peak_commit, commit)
-                    if child.poll() is not None:
-                        break
-                else:
-                    pid, status, usage = os.wait4(child.pid, os.WNOHANG)
-                    if pid:
-                        child.returncode = os.waitstatus_to_exitcode(status)
-                        peak_rss = usage.ru_maxrss * (1 if sys.platform == 'darwin' else 1024)
-                        break
-                time.sleep(0.05)
-        finally:
-            if monitor:
-                monitor.close()
-    return dict(exit_code=child.returncode, elapsed_seconds=round(time.monotonic()-started, 3),
+                    monitor.close()
+    return dict(exit_code=child.returncode, elapsed_seconds=round(finished-started, 6),
                 peak_working_set_bytes=peak_rss, peak_commit_bytes=peak_commit or None,
                 sampled_scratch_bytes=peak_scratch)
 

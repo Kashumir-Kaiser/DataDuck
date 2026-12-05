@@ -165,6 +165,7 @@ fn render(
     let mut retained = Vec::new();
     let mut summaries = Vec::new();
     let mut incompatibility = None;
+    let mut minimum_size = powerbi::ModelSize::new();
     let total = data.groups.len();
     for (gi, mut g) in data.groups.into_iter().enumerate() {
         progress(Phase::Profiling(gi + 1, total));
@@ -181,10 +182,11 @@ fn render(
         let inf = g.inference(headers.len(), None)?;
         let mut profiler = Profiler::new(&headers, inf, &s)?;
         if retain && incompatibility.is_none() {
-            match headers
-                .iter()
-                .try_for_each(|name| powerbi::validate_profile_names(&g.name, name))
-            {
+            match minimum_size.add_table(headers.len(), 0).and_then(|()| {
+                headers
+                    .iter()
+                    .try_for_each(|name| powerbi::validate_profile_names(&g.name, name))
+            }) {
                 Ok(()) => profiler.defer_powerbi(),
                 Err(e) => {
                     incompatibility = Some(e.to_string());
@@ -420,6 +422,40 @@ mod tests {
             .map(|row| (row["Source"].as_str(), row["F0001"].as_str()))
             .collect();
         assert_eq!(values, [("A.csv", "Replacement"), ("C.csv", "Third")]);
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_model_publishes_html_and_releases_session() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        let input = dir.join("wide.csv");
+        let headers: Vec<_> = (0..16_000).map(|i| format!("Field{i}")).collect();
+        fs::write(
+            &input,
+            format!(
+                "{}\n{}\n",
+                headers.join(","),
+                vec!["x"; headers.len()].join(",")
+            ),
+        )?;
+        let root = dir.join("sessions");
+        let scratch = Scratch::new(Some(&root), 1 << 28)?;
+        let run = scratch.path().to_owned();
+        let report = create_with_scratch(
+            input_files(&[input], &root)?,
+            dir.join("wide.html"),
+            scratch,
+            &|_| {},
+        )?;
+        assert_eq!(report.rows, 1);
+        assert!(fs::read_to_string(&report.html)?.contains("Field15999"));
+        assert!(report
+            .incompatibility()
+            .unwrap()
+            .contains("16,000 columns and tables"));
+        assert!(report.project_data().is_err());
+        assert!(!run.exists());
         Ok(())
     }
 

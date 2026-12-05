@@ -325,6 +325,23 @@ def verify_picker(app, work):
     app.button('Choose files').wait('visible enabled')
 
 
+def verify_wide_dashboard(app, work, scratch):
+    source = work/'wide.csv'
+    width = 16_000
+    source.write_text(','.join(f'Field{i}' for i in range(width)) + '\n' + ','.join(['x'] * width) + '\n')
+    previous_runs = set(scratch.glob('dataduck-*'))
+    app.pick([source])
+    app.click('Create dashboard')
+    app.button('Open dashboard').wait('visible enabled', timeout=60)
+    app.text('16,000 columns and tables').wait('visible')
+    app.text('Temporary data released.').wait('visible')
+    assert not app.button('Create Power BI project').is_enabled()
+    assert set(scratch.glob('dataduck-*')) <= previous_runs
+    assert 'Field15999' in source.with_suffix('.html').read_text(encoding='utf-8')
+    app.click('New report')
+    app.button('Choose files').wait('visible enabled')
+
+
 def gui_run(exe, inputs, expected, case, move_input=False, desktop_fixture=None):
     app = Launcher(exe)
     job = None
@@ -332,6 +349,7 @@ def gui_run(exe, inputs, expected, case, move_input=False, desktop_fixture=None)
         job = Job(app.process.pid)
         if move_input:
             verify_picker(app,inputs.parent)
+            verify_wide_dashboard(app,inputs.parent,job.scratch)
         files = [desktop_fixture] if desktop_fixture else sorted(inputs.iterdir())
         # Explorer truncates very long *typed* paths in its filename edit.
         # These are genuine multi-selections, accumulated through Add files.

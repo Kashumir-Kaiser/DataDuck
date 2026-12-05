@@ -5,6 +5,7 @@ pub(crate) use facts::validate_profile_names;
 mod pipeline;
 mod planner;
 mod render;
+pub(crate) use render::ModelSize;
 mod storage;
 pub(crate) use pipeline::{run, Command};
 

@@ -107,7 +107,7 @@ fn prepare(
     let mut list = Vec::new();
     let mut used = BTreeSet::new();
     let mut names_bytes = 0usize;
-    let mut columns_and_tables = 0usize;
+    let mut minimum_size = super::ModelSize::new();
     for group in groups {
         resource::check_cancel()?;
         let names = headers(group)?;
@@ -116,8 +116,7 @@ fn prepare(
             names_bytes <= 16 << 20,
             "Power BI model field names exceed 16 MiB; select fewer columns in the source recipe"
         );
-        columns_and_tables += names.len() + 3; // table, source name, source row number
-        ensure!(columns_and_tables <= 16_000, "Power BI model exceeds 16,000 tables plus columns; select fewer fields in the source recipe");
+        minimum_size.add_table(names.len(), 0)?;
         let id = table_id(&names);
         let old = if updating {
             Some(
