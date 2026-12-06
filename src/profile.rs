@@ -60,11 +60,22 @@ impl Decimal {
         }
     }
     fn parse(raw: &str, preserve_id: bool) -> Option<(Self, bool)> {
-        Self::parse_with_limit(raw, preserve_id, 512)
+        Self::parse_with_limits(raw, preserve_id, 512, 128)
     }
-    fn parse_with_limit(raw: &str, preserve_id: bool, exp_limit: i32) -> Option<(Self, bool)> {
+    // Rendered histogram cuts can span both extremes of the input exponent range.
+    fn canonical(raw: &str) -> Result<Self> {
+        Self::parse_with_limits(raw, false, 1024, 2048)
+            .map(|(value, _)| value)
+            .context("invalid canonical number")
+    }
+    fn parse_with_limits(
+        raw: &str,
+        preserve_id: bool,
+        exp_limit: i32,
+        max_digits: usize,
+    ) -> Option<(Self, bool)> {
         // This limit bounds both decimal arithmetic and retained extrema per column.
-        if raw.len() > 144 || raw.is_empty() {
+        if raw.len() > max_digits + 16 || raw.is_empty() {
             return None;
         }
         let (negative, unsigned) = if let Some(s) = raw.strip_prefix('-') {
@@ -83,7 +94,7 @@ impl Decimal {
                 })?;
         let (whole, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
         let ndigits = whole.len() + frac.len();
-        if !(1..=128).contains(&ndigits)
+        if !(1..=max_digits).contains(&ndigits)
             || !whole
                 .bytes()
                 .chain(frac.bytes())
@@ -390,14 +401,6 @@ impl Inference {
             }
         }
         Ok(())
-    }
-    #[allow(dead_code)]
-    pub fn merge(&mut self, other: &Self) -> Result<()> {
-        ensure!(
-            self.types.len() == other.types.len(),
-            "cannot merge inferences of different widths"
-        );
-        self.merge_mapped(other, &(0..other.types.len()).collect::<Vec<_>>())
     }
     pub fn merge_mapped(&mut self, other: &Self, map: &[usize]) -> Result<()> {
         ensure!(
@@ -934,8 +937,7 @@ impl Reduction {
             );
         }
         if let Some(h) = &mut self.number {
-            let (v, _) =
-                Decimal::parse_with_limit(key, false, 1024).context("invalid canonical number")?;
+            let v = Decimal::canonical(key)?;
             if let Some(evidence) = &mut self.col.evidence {
                 evidence.numeric(&v);
             }
@@ -1006,6 +1008,22 @@ mod tests {
         assert_eq!(serde_json::to_value(&p)?, v);
         Ok(v)
     }
+    #[test]
+    fn canonical_numbers_round_trip_at_precision_and_exponent_limits() -> Result<()> {
+        let digits = "1".repeat(128);
+        for literal in [
+            format!(".{digits}"),
+            format!("-.{digits}e-5"),
+            format!("{digits}e512"),
+            format!(".{digits}e-512"),
+        ] {
+            let value = Decimal::parse(&literal, false).unwrap().0;
+            assert_eq!(Decimal::canonical(&value.label())?, value);
+        }
+        assert!(Decimal::parse(&format!(".{digits}1"), false).is_none());
+        Ok(())
+    }
+
     #[test]
     fn full_column_conflicts_and_sparse_accounting() -> Result<()> {
         let r = report(

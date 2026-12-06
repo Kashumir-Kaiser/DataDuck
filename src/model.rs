@@ -43,6 +43,15 @@ pub struct Issue {
     pub message: String,
     pub excerpt: String,
     pub loss: bool,
+    #[serde(skip)]
+    pub rejected_record: bool,
+}
+
+impl Issue {
+    pub fn rejecting_record(mut self) -> Self {
+        self.rejected_record = true;
+        self
+    }
 }
 
 pub enum Event {

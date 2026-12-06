@@ -358,6 +358,7 @@ impl<F: FnMut(Event) -> Result<bool>> Parser<F> {
                 message: p.message,
                 excerpt: p.excerpt,
                 loss: true,
+                rejected_record: true,
             })
         } else {
             Event::Row(Row {

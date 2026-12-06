@@ -1,6 +1,7 @@
 //! Stage a new Power BI project or one immutable data snapshot on its destination volume.
 use super::{facts, render, Contract, MODEL_LIMIT};
 use crate::naming::valid_project_name;
+use crate::rename_new;
 use crate::resource::{check_cancel, FREE_RESERVE};
 use anyhow::{bail, ensure, Context, Result};
 use sha2::{Digest, Sha256};
@@ -142,33 +143,6 @@ fn project_lock(project: &Path) -> Result<File> {
         )
     })?;
     Ok(f)
-}
-
-// Renaming over an empty destination directory is permitted by POSIX rename().
-// Use the platform's explicit no-replace operation for publication.
-fn rename_new(from: &Path, to: &Path) -> Result<()> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        use rustix::fs::{renameat_with, RenameFlags, CWD};
-        renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(io::Error::from)?;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUGH};
-        let a: Vec<_> = from.as_os_str().encode_wide().chain([0]).collect();
-        let b: Vec<_> = to.as_os_str().encode_wide().chain([0]).collect();
-        // Both buffers are NUL-terminated paths and remain valid through the call.
-        if unsafe { MoveFileExW(a.as_ptr(), b.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-    }
-    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-    bail!(
-        "atomic no-overwrite directory publication is unsupported on this platform: {}",
-        to.display()
-    );
-    Ok(())
 }
 
 fn portable_path(path: &Path) -> PathBuf {

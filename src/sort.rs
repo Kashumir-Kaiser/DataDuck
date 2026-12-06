@@ -11,6 +11,7 @@ use crate::resource::{check_cancel, Scratch, ScratchFile};
 use anyhow::{ensure, Context, Result};
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, VecDeque};
+use std::hash::{BuildHasher, RandomState};
 use std::io::{BufRead, BufReader, BufWriter, Seek, Write};
 use std::mem;
 
@@ -19,12 +20,17 @@ const INDEX_BYTES: usize = 16 * 1024 * 1024;
 const FAN_IN: usize = 16;
 const IO_BUFFER_BYTES: usize = 128 * 1024;
 const HEADER_BYTES: usize = 16;
+// Up to 65 KiB of indices into the current run. Separate columns' slots so
+// a stream of identifiers does not evict the neighboring low-cardinality fields.
+const CACHE_GROUPS: usize = 256;
+const CACHE_KEYS: usize = 64;
 
 #[derive(Clone, Copy)]
 struct Entry {
     group: u32,
     start: u32,
     len: u32,
+    weight: u32,
 }
 
 impl Entry {
@@ -52,13 +58,15 @@ fn emit_entries(
         let key = entry.key(arena);
         match &mut pending {
             Some((group, prior_key, count)) if entry.group == *group && key == *prior_key => {
-                *count = count.checked_add(1).context("frequency count overflow")?;
+                *count = count
+                    .checked_add(u64::from(entry.weight))
+                    .context("frequency count overflow")?;
             }
             _ => {
                 if let Some((group, value, count)) = pending {
                     visit(group, value, count)?;
                 }
-                pending = Some((entry.group, key, 1));
+                pending = Some((entry.group, key, u64::from(entry.weight)));
             }
         }
     }
@@ -223,6 +231,9 @@ pub(crate) struct Sorter {
     scratch: Scratch,
     arena: Vec<u8>,
     entries: Vec<Entry>,
+    recent: Vec<u32>,
+    last: Box<[u32; CACHE_GROUPS]>,
+    hash: RandomState,
     tiers: Vec<Vec<ScratchFile>>,
     arena_limit: usize,
     entry_limit: usize,
@@ -235,6 +246,9 @@ impl Sorter {
             scratch: scratch.clone(),
             arena: Vec::new(),
             entries: Vec::new(),
+            recent: Vec::new(),
+            last: Box::new([u32::MAX; CACHE_GROUPS]),
+            hash: RandomState::new(),
             tiers: Vec::new(),
             arena_limit: ARENA_BYTES,
             entry_limit: INDEX_BYTES / mem::size_of::<Entry>(),
@@ -242,11 +256,32 @@ impl Sorter {
         })
     }
 
+    fn increment(&mut self, index: u32, group: u32, key: &[u8]) -> bool {
+        if let Some(entry) = self.entries.get_mut(index as usize) {
+            if entry.group == group && entry.weight < u32::MAX && entry.key(&self.arena) == key {
+                entry.weight += 1;
+                return true;
+            }
+        }
+        false
+    }
+
     pub(crate) fn push(&mut self, group: u32, key: &[u8]) -> Result<()> {
         ensure!(
             key.len() <= MAX_CELL && key.len() <= self.arena_limit,
             "frequency key exceeds the supported cell size"
         );
+        let column = group as usize % CACHE_GROUPS;
+        if self.increment(self.last[column], group, key) {
+            return Ok(());
+        }
+        let slot = column * CACHE_KEYS + (self.hash.hash_one(key) as usize % CACHE_KEYS);
+        if let Some(&index) = self.recent.get(slot) {
+            if self.increment(index, group, key) {
+                self.last[column] = index;
+                return Ok(());
+            }
+        }
         if key.len() > self.arena_limit - self.arena.len() || self.entries.len() == self.entry_limit
         {
             self.flush_entries()?;
@@ -256,10 +291,16 @@ impl Sorter {
         let entry_count = self.entries.len() + 1;
         reserve_bounded(&mut self.entries, entry_count, self.entry_limit)?;
         self.arena.extend_from_slice(key);
+        if slot >= self.recent.len() {
+            self.recent.resize(slot + 1, u32::MAX);
+        }
+        self.last[column] = self.entries.len() as u32;
+        self.recent[slot] = self.last[column];
         self.entries.push(Entry {
             group,
             start: start as u32,
             len: key.len() as u32,
+            weight: 1,
         });
         Ok(())
     }
@@ -276,6 +317,8 @@ impl Sorter {
         })?;
         self.arena.clear();
         self.entries.clear();
+        self.recent.clear();
+        self.last.fill(u32::MAX);
         let mut level = 0;
         loop {
             if self.tiers.len() == level {
@@ -346,6 +389,27 @@ mod tests {
             Ok(())
         })?;
         assert_eq!(got, oracle.into_iter().collect::<Vec<_>>());
+        Ok(())
+    }
+
+    #[test]
+    fn interleaved_repeats_use_one_weighted_entry_per_column() -> Result<()> {
+        let scratch = Scratch::new(None, 1)?;
+        let mut sorter = Sorter::new(&scratch)?;
+        sorter.entry_limit = 5;
+        for _ in 0..10_000 {
+            for group in 0..5 {
+                sorter.push(group, &[group as u8])?;
+            }
+        }
+        assert_eq!(sorter.entries.len(), 5);
+        let mut n = 0;
+        sorter.finish(|group, key, weight| {
+            assert_eq!((group, key, weight), (n, [n as u8].as_slice(), 10_000));
+            n += 1;
+            Ok(())
+        })?;
+        assert_eq!(n, 5);
         Ok(())
     }
 

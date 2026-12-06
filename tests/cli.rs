@@ -605,3 +605,77 @@ fn dates_promote_to_local_midnight_across_sources() {
         3
     );
 }
+
+#[test]
+fn rejected_csv_record_survives_column_projection() {
+    let dir = tempdir().unwrap();
+    let w = dir.path();
+    fs::write(
+        w.join("source.csv"),
+        "Name,Amount\nDuck,1\nGoose,\"2\"bad\n",
+    )
+    .unwrap();
+    for (selection, exit) in [
+        ("", 2),
+        ("column_range=[1,1]", 2),
+        ("column_range=[1,1]\ndata_end_row=2", 0),
+    ] {
+        fs::write(
+            w.join("recipe.toml"),
+            format!("version=1\n[[source]]\npath='source.csv'\n{selection}\n"),
+        )
+        .unwrap();
+        cli(
+            w,
+            &[
+                "build",
+                "source.csv",
+                "--config",
+                "recipe.toml",
+                "-o",
+                "out.html",
+                "--overwrite",
+            ],
+            exit,
+        );
+        let doc = report(&w.join("out.html"));
+        let s = &doc["sources"][0];
+        assert_eq!(s["rows"], 1);
+        assert_eq!(s["rejected_rows"], u64::from(exit == 2));
+        assert_eq!(s["status"], if exit == 2 { "partial" } else { "complete" });
+        if exit == 2 {
+            assert_eq!(s["issues"]["trailing_quoted_data"], 1);
+            assert!(s["examples"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["row"] == 3 && e["col"] == 1));
+        }
+    }
+}
+
+#[test]
+fn automatic_header_probe_reads_past_one_oversized_header() {
+    let t = tempdir().unwrap();
+    let w = t.path();
+    let labels = ["A", "B", "C"].map(|s| s.repeat(720 * 1024));
+    for title in ["", "Annual report\n"] {
+        fs::write(
+            w.join("wide.csv"),
+            format!("{title}{}\n\n1,2,3\n", labels.join(",")),
+        )
+        .unwrap();
+        cli(
+            w,
+            &["build", "wide.csv", "-o", "wide.html", "--overwrite"],
+            0,
+        );
+        let doc = report(&w.join("wide.html"));
+        assert_eq!(doc["tables"][0]["rows"], 1);
+        assert_eq!(doc["tables"][0]["profile"]["columns"][2]["name"], labels[2]);
+    }
+    let inspect = cli(w, &["inspect", "wide.csv", "--rows", "1"], 0);
+    assert!(String::from_utf8(inspect.stdout)
+        .unwrap()
+        .contains("Columns: "));
+}

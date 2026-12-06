@@ -901,6 +901,7 @@ fn issue(row: u32, col: Option<usize>, code: &str, message: &str, raw: &str) -> 
         message: message.to_owned(),
         excerpt: raw.chars().take(120).collect(),
         loss: true,
+        rejected_record: false,
     }
 }
 
@@ -1252,13 +1253,16 @@ impl Workbook {
                             if bytes > ROW_LIMIT {
                                 oversized = true;
                                 row.cells.clear();
-                                send(Output::Issue(self::issue(
-                                    last_row,
-                                    None,
-                                    "oversized_row",
-                                    "row exceeded byte limit",
-                                    "",
-                                )))?;
+                                send(Output::Issue(
+                                    self::issue(
+                                        last_row,
+                                        None,
+                                        "oversized_row",
+                                        "row exceeded byte limit",
+                                        "",
+                                    )
+                                    .rejecting_record(),
+                                ))?;
                             } else {
                                 if let Some(issue) = issue {
                                     send(Output::Issue(issue))?;

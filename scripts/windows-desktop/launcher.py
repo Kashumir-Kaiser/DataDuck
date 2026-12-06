@@ -400,6 +400,7 @@ def gui_run(exe, inputs, expected, case, move_input=False, desktop_fixture=None)
         if case:
             assert not workloads.verify_report(html,case,expected), 'HTML counts failed'
         if move_input:
+            app.text('Partial report · 3 accepted rows · 1 rejected row').wait('visible')
             files[0].rename(files[0].with_suffix('.moved'))
             (inputs/'PricesBI').mkdir()
             app.click('Create Power BI project')
@@ -446,7 +447,7 @@ def main():
         elif not args.benchmark:
             inputs = root/'inputs'
             inputs.mkdir()
-            (inputs/'January.csv').write_text('Make,Price\nAlpha,2\nBeta,4\nGamma,6\n')
+            (inputs/'January.csv').write_text('Make,Price\nAlpha,2\nBeta,4\nGamma,6\nBroken,"7"x\n')
             small = gui_run(exe,inputs,3,None,move_input=True)
             results['runs'].append(dict(case='three-row', **small))
             for case, width, with_axis in [('wide', 16_000, False), ('wide-one-axis', 15_967, True)]:

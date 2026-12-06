@@ -119,19 +119,23 @@ pub struct ColumnRule {
 
 impl SourceRule {
     pub fn includes_issue(&self, issue: &Issue) -> bool {
-        // Cell conversion diagnostics apply to selected headers and data.
-        // Parser and worksheet structure errors retain their source-wide scope.
-        let Some(col) = issue.col else {
-            return true;
-        };
-        self.column_range
-            .is_none_or(|[first, last]| (first..=last).contains(&(col + 1)))
-            && (self.header_rows.binary_search(&issue.row).is_ok()
-                || (issue.row
-                    >= self.data_start_row.unwrap_or_else(|| {
-                        self.header_rows.last().map_or(1, |r| r.saturating_add(1))
-                    })
-                    && self.data_end_row.is_none_or(|end| issue.row <= end)))
+        if !issue.rejected_record && issue.col.is_none() {
+            return true; // Source-wide diagnostic.
+        }
+        let selected_row = self.header_rows.binary_search(&issue.row).is_ok()
+            || (issue.row
+                >= self
+                    .data_start_row
+                    .unwrap_or_else(|| self.header_rows.last().map_or(1, |r| r.saturating_add(1)))
+                && self.data_end_row.is_none_or(|end| issue.row <= end));
+        // A malformed field can discard the entire record, including selected columns.
+        selected_row
+            && (issue.rejected_record
+                || self.column_range.is_none_or(|[first, last]| {
+                    issue
+                        .col
+                        .is_some_and(|col| (first..=last).contains(&(col + 1)))
+                }))
     }
     fn validate(&mut self) -> Result<()> {
         ensure!(!self.path.trim().is_empty(), "path is required");
@@ -266,7 +270,7 @@ pub struct Layout {
     rules: BTreeMap<usize, ColumnRule>,
 }
 
-fn populated(cell: &Cell) -> bool {
+pub(crate) fn populated(cell: &Cell) -> bool {
     !matches!(cell.kind, Kind::Missing) && !cell.value.trim().is_empty()
 }
 
@@ -530,6 +534,7 @@ fn row_issue(
         message: message.into(),
         excerpt: text.into(),
         loss,
+        rejected_record: false,
     }
 }
 
@@ -563,14 +568,17 @@ impl Layout {
                 c.col >= end
                     && (populated(c) || matches!(c.kind, Kind::Missing) && !c.value.is_empty())
             }) {
-                issues(row_issue(
-                    &row,
-                    Some(cell.col),
-                    "extra_fields",
-                    "row has populated cells beyond header",
-                    &cell.value,
-                    true,
-                ))?;
+                issues(
+                    row_issue(
+                        &row,
+                        Some(cell.col),
+                        "extra_fields",
+                        "row has populated cells beyond header",
+                        &cell.value,
+                        true,
+                    )
+                    .rejecting_record(),
+                )?;
                 return Ok(None);
             }
             issues(row_issue(

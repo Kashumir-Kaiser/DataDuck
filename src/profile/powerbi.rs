@@ -59,13 +59,8 @@ fn is_plain_canonical_number(raw: &str) -> bool {
     fraction.len() <= 6 && !fraction.ends_with('0') && fraction.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn canonical(s: &str) -> Result<Decimal> {
-    Ok(Decimal::parse_with_limit(s, false, 1024)
-        .context("invalid canonical number")?
-        .0)
-}
 pub fn compare_numbers(a: &str, b: &str) -> Result<Ordering> {
-    Ok(canonical(a)?.cmp(&canonical(b)?))
+    Ok(Decimal::canonical(a)?.cmp(&Decimal::canonical(b)?))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -231,7 +226,7 @@ impl Column {
     }
     pub fn histogram(&self) -> Result<HistogramSpec> {
         let (lo, hi) = self.extrema()?;
-        let (low, high) = (canonical(lo)?, canonical(hi)?);
+        let (low, high) = (Decimal::canonical(lo)?, Decimal::canonical(hi)?);
         let cuts = DecimalBins::new(&low, &high).cuts;
         Ok(HistogramSpec { low, high, cuts })
     }
@@ -258,7 +253,7 @@ pub struct HistogramSpec {
 }
 impl HistogramSpec {
     pub fn key(&self, value: &str) -> Result<i32> {
-        let v = canonical(value)?;
+        let v = Decimal::canonical(value)?;
         Ok(if v < self.low {
             0
         } else if v > self.high {

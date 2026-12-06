@@ -21,6 +21,8 @@ pub(crate) struct ReportSession {
     pub html: PathBuf,
     pub rows: u64,
     pub skipped: usize,
+    pub partial: bool,
+    pub rejected_rows: u64,
     export: std::result::Result<ProjectData, String>,
 }
 
@@ -310,6 +312,8 @@ fn render(
             html: paths.html,
             rows: data.sources.rows,
             skipped: data.sources.skipped,
+            partial,
+            rejected_rows: data.sources.rejected_rows,
             export: match incompatibility {
                 Some(reason) => Err(reason),
                 None => Ok(ProjectData {
@@ -390,6 +394,27 @@ mod tests {
         let run_dir = report.project_data()?.scratch.path().to_owned();
         drop(report);
         assert!(!run_dir.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn partially_recovered_source_reports_rejected_rows_to_launcher() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        let root = dir.join("sessions");
+        let input = dir.join("source.csv");
+        fs::write(&input, "Name,Value\nDuck,4\nGoose,\"5\"x\n")?;
+        let report = create(
+            input_files(&[input], &root)?,
+            dir.join("out.html"),
+            &root,
+            &|_| {},
+        )?;
+        assert!(report.partial);
+        assert_eq!(
+            (report.rows, report.rejected_rows, report.skipped),
+            (1, 1, 0)
+        );
         Ok(())
     }
 

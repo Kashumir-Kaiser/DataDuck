@@ -30,14 +30,10 @@ impl SourceList for [Source] {
         Ok(())
     }
 }
-impl SourceList for Vec<Source> {
-    fn serialize_to<W: Write>(&self, w: W, e: bool) -> Result<()> {
-        self.as_slice().serialize_to(w, e)
-    }
-}
 pub struct Catalog {
     file: BufWriter<ScratchFile>,
     pub rows: u64,
+    pub rejected_rows: u64,
     pub partial: bool,
     pub skipped: usize,
     count: usize,
@@ -47,6 +43,7 @@ impl Catalog {
         Ok(Self {
             file: BufWriter::new(s.create()?),
             rows: 0,
+            rejected_rows: 0,
             partial: false,
             skipped: 0,
             count: 0,
@@ -56,6 +53,7 @@ impl Catalog {
         serde_json::to_writer(&mut self.file, s)?;
         self.file.write_all(b"\n")?;
         self.rows += s.rows;
+        self.rejected_rows += s.rejected_rows;
         self.skipped += usize::from(s.status == "skipped");
         self.partial |= s.status != "complete";
         self.count += 1;

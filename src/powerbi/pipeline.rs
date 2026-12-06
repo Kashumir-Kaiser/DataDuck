@@ -162,7 +162,12 @@ fn prepare(
     Ok((list, chosen))
 }
 
-fn update_column(table: &mut Table, i: usize, col: &crate::profile::Column) -> Result<()> {
+fn update_column(
+    table: &mut Table,
+    i: usize,
+    col: &crate::profile::Column,
+    incoming: Type,
+) -> Result<()> {
     let field = &table.fields[i];
     ensure!(
         field.key == header_key(&col.name),
@@ -171,15 +176,15 @@ fn update_column(table: &mut Table, i: usize, col: &crate::profile::Column) -> R
     );
     let compatible_kind = col.valid == 0
         || match field.kind {
-            Type::Integer | Type::Decimal => matches!(col.kind, Type::Integer | Type::Decimal),
-            Type::Datetime | Type::Date => matches!(col.kind, Type::Datetime | Type::Date),
+            Type::Integer | Type::Decimal => matches!(incoming, Type::Integer | Type::Decimal),
+            Type::Datetime | Type::Date => matches!(incoming, Type::Datetime | Type::Date),
             Type::Empty | Type::Text => true,
-            Type::Boolean => col.kind == Type::Boolean,
+            Type::Boolean => incoming == Type::Boolean,
         };
     ensure!(compatible_kind && col.supports_import(field.import)?
         && !(col.valid > 0 && field.import == ImportType::DateTime && field.utc != col.utc()),
         "schema changed for {}.{}: saved {:?} ({:?}), incoming {:?} ({:?}); run powerbi export into a fresh folder",
-        table.name, field.name, field.kind, field.import, col.kind, col.import_type()?);
+        table.name, field.name, field.kind, field.import, incoming, col.import_type()?);
     if col.valid > 0 {
         if let Some(axis) = table.axes.iter_mut().find(|a| a.field == i) {
             match &mut axis.spec {
@@ -262,10 +267,19 @@ fn process_table(
     } else {
         kinds.clone()
     };
-    // Validate refreshes against incoming evidence. When the saved conversion
-    // differs, replay private segments to summarize precisely the fact values.
-    let fact_inference =
-        (updating && writing_kinds != kinds).then(|| inf.clone().with_fact_kinds(&writing_kinds));
+    // Integer and decimal use identical canonical values, extrema and import
+    // evidence. Label that profile with the saved type without sorting it twice.
+    let needs_replay = kinds.iter().zip(&writing_kinds).any(|(&incoming, &saved)| {
+        incoming != saved
+            && !(matches!(incoming, Type::Integer | Type::Decimal)
+                && matches!(saved, Type::Integer | Type::Decimal))
+    });
+    let fact_inference = needs_replay.then(|| inf.clone().with_fact_kinds(&writing_kinds));
+    let inf = if !needs_replay && kinds != writing_kinds {
+        inf.with_fact_kinds(&writing_kinds)
+    } else {
+        inf
+    };
     let mut profiler = Profiler::new(&fields, inf, scratch)?;
     profiler.enable_powerbi();
     let mut plain = if helpers {
@@ -289,7 +303,7 @@ fn process_table(
     if updating {
         profile
             .columns
-            .try_for_each(|i, c| update_column(&mut table, i, c))?;
+            .try_for_each(|i, c| update_column(&mut table, i, c, kinds[i]))?;
     }
     if let Some(inference) = fact_inference {
         drop(profile);

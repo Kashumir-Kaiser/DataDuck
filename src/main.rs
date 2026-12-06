@@ -186,16 +186,7 @@ impl Audit<'_> {
         *self.source.issues.entry(e.code.clone()).or_default() += 1;
         if e.loss {
             self.source.status = "partial".into();
-            if matches!(
-                e.code.as_str(),
-                "extra_fields"
-                    | "oversized_row"
-                    | "cell_too_large"
-                    | "too_many_columns"
-                    | "row_too_large"
-                    | "invalid_encoding"
-                    | "trailing_quoted_data"
-            ) {
+            if e.rejected_record {
                 self.source.rejected_rows += 1;
             }
         }
@@ -257,7 +248,14 @@ impl HeaderProbe {
             );
             row.number >= last
         } else {
-            !before_data && (self.rows.len() + 1 >= 32 || self.bytes >= 2 << 20)
+            // A large header still needs a following data row. If a one-cell
+            // title precedes the header, retain the third row for confirmation.
+            let enough_rows = rule.headerless
+                || self.rows.first().is_some_and(|first| {
+                    self.rows.len() >= 2
+                        || first.cells.iter().filter(|c| layout::populated(c)).count() != 1
+                });
+            !before_data && (self.rows.len() + 1 >= 32 || (self.bytes >= 2 << 20 && enough_rows))
         };
         self.rows.push(row);
         Ok(None)
@@ -923,6 +921,33 @@ impl Group {
     }
 }
 
+// Renaming over an empty destination directory is permitted by POSIX rename().
+// Use the platform's explicit no-replace operation for publication.
+fn rename_new(from: &Path, to: &Path) -> Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use rustix::fs::{renameat_with, RenameFlags, CWD};
+        renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(io::Error::from)?;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUGH};
+        let a: Vec<_> = from.as_os_str().encode_wide().chain([0]).collect();
+        let b: Vec<_> = to.as_os_str().encode_wide().chain([0]).collect();
+        // Both buffers are NUL-terminated paths and remain valid through the call.
+        if unsafe { MoveFileExW(a.as_ptr(), b.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    anyhow::bail!(
+        "atomic no-overwrite directory publication is unsupported on this platform: {}",
+        to.display()
+    );
+    Ok(())
+}
+
 fn publish(
     paths: &OutputPaths,
     html: NamedTempFile,
@@ -934,26 +959,15 @@ fn publish(
     let mut owned_dir = None;
     let res = (|| -> Result<()> {
         if let (Some(stage), Some(dest)) = (clean, &paths.clean) {
-            fs::create_dir(dest)?;
+            // Keep the staged filenames for rollback without removing anything
+            // another writer may add to the published directory.
+            let files = fs::read_dir(stage.path())?
+                .map(|entry| Ok(dest.join(entry?.file_name())))
+                .collect::<io::Result<Vec<_>>>()?;
+            rename_new(stage.path(), dest)?;
+            let _ = stage.keep();
             owned_dir = Some(dest.clone());
-            for ent in stage.path().read_dir()? {
-                let e = ent?;
-                let dst = dest.join(e.file_name());
-                fs::hard_link(e.path(), &dst).or_else(|_| {
-                    let mut target = fs::OpenOptions::new()
-                        .create_new(true)
-                        .write(true)
-                        .open(&dst)?;
-                    let result = io::copy(&mut File::open(e.path())?, &mut target)
-                        .and_then(|_| target.sync_all());
-                    if result.is_err() {
-                        drop(target);
-                        let _ = fs::remove_file(&dst);
-                    }
-                    result
-                })?;
-                owned.push(dst);
-            }
+            owned.extend(files);
         }
         if let (Some(stage), Some(dest)) = (issues, &paths.issues) {
             stage.persist_noclobber(dest)?;
@@ -1029,4 +1043,83 @@ fn main() -> std::process::ExitCode {
         install_cancel_handler()?;
         run_command(cli, &guard)
     })())
+}
+
+#[cfg(test)]
+mod publication_tests {
+    use super::*;
+
+    #[test]
+    fn clean_directory_publication_preserves_collisions_and_rolls_back_on_html_failure(
+    ) -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        let clean = dir.join("clean");
+        let html = dir.join("out.html");
+        let issues = dir.join("issues.ndjson");
+        let paths = OutputPaths {
+            clean: Some(clean.clone()),
+            html: html.clone(),
+            issues: Some(issues.clone()),
+        };
+        for collide_with_clean in [true, false] {
+            let stage = tempfile::tempdir_in(dir)?;
+            fs::write(stage.path().join("table-0001.csv"), "x\n1\n")?;
+            if collide_with_clean {
+                fs::create_dir(&clean)?;
+            } else {
+                fs::write(&html, b"existing HTML")?;
+            }
+            assert!(publish(
+                &paths,
+                NamedTempFile::new_in(dir)?,
+                Some(NamedTempFile::new_in(dir)?),
+                Some(stage),
+                false
+            )
+            .is_err());
+            if collide_with_clean {
+                assert_eq!(fs::read_dir(&clean)?.count(), 0);
+                fs::remove_dir(&clean)?;
+                assert!(!html.exists());
+            } else {
+                assert!(!clean.exists());
+                assert_eq!(fs::read(&html)?, b"existing HTML");
+            }
+            assert!(!issues.exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn numeric_refresh_reuses_one_sort_and_the_same_snapshot() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let csv = temp.path().join("values.csv");
+        let project = temp.path().join("Numbers");
+        let guard = resource::MemoryGuard::install()?;
+        let run = |subcommand: &str| -> Result<()> {
+            let opts = Cli::try_parse_from([
+                "dataduck".as_ref(),
+                "powerbi".as_ref(),
+                subcommand.as_ref(),
+                csv.as_os_str(),
+                "-o".as_ref(),
+                project.as_os_str(),
+            ])?;
+            assert!(!run_command(opts, &guard)?);
+            Ok(())
+        };
+        fs::write(&csv, "Amount\n42.0\n43.0\n42.0\n")?;
+        run("export")?;
+        let snapshots = project.join("DataDuck/snapshots");
+        let original = fs::read_dir(&snapshots)?.next().unwrap()?.path();
+        fs::write(&csv, "Amount\n42\n43\n42\n")?;
+        let before = sort::PROFILE_SORTS.get();
+        run("update-data")?;
+        assert_eq!(sort::PROFILE_SORTS.get() - before, 1);
+        // Snapshot identity covers facts, axis keys, bin definitions and profile counts.
+        assert_eq!(fs::read_dir(snapshots)?.count(), 1);
+        assert!(fs::read_to_string(original.join("profile.csv"))?.contains(",decimal,3,3,0,2,"));
+        Ok(())
+    }
 }

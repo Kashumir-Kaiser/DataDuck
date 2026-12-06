@@ -68,7 +68,9 @@ function drawResult(result) {
   el('form').hidden = true;
   el('result').hidden = false;
   el('report').textContent = result.name;
-  el('totals').textContent = result.rows.toLocaleString() + ' accepted rows' +
+  el('totals').textContent = (result.partial ? 'Partial report · ' : '') +
+    result.rows.toLocaleString() + (result.rows === 1 ? ' accepted row' : ' accepted rows') +
+    (result.rejected_rows ? ' · ' + result.rejected_rows.toLocaleString() + (result.rejected_rows === 1 ? ' rejected row' : ' rejected rows') : '') +
     (result.skipped ? ' · ' + result.skipped.toLocaleString() + (result.skipped === 1 ? ' skipped source' : ' skipped sources') : '');
   el('projectName').value = result.project_name;
   el('projectError').textContent = result.unavailable || '';

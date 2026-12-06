@@ -9,6 +9,10 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
+      desktop_benchmark:
+        description: Measure this Windows executable in the fixed 4 GiB desktop guest
+        type: boolean
+        default: false
       full_benchmark:
         description: Run the full Windows workload matrix
         type: boolean
@@ -108,6 +112,28 @@ jobs:
           else
             gh release create "$GITHUB_REF_NAME" dataduck.exe dataduck.exe.sha256 --verify-tag --generate-notes --title "DataDuck ${GITHUB_REF_NAME}"
           fi
+  desktop-benchmark:
+    if: github.event_name == 'workflow_dispatch' && inputs.desktop_benchmark
+    needs: test
+    runs-on: windows-2025
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: dataduck-windows-x64
+          path: bin
+      - shell: powershell
+        run: |
+          ./scripts/windows-desktop/guest-benchmark.ps1
+          if (!$?) { throw 'Guest benchmark failed' }
+          Copy-Item bin/dataduck.exe.sha256 "$env:RUNNER_TEMP/guest-metrics/"
+          Set-Content -Encoding ascii "$env:RUNNER_TEMP/guest-metrics/commit.txt" $env:GITHUB_SHA
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows11-4gb-benchmark
+          path: ${{ runner.temp }}/guest-metrics
   full-benchmark:
     if: github.event_name == 'workflow_dispatch' && inputs.full_benchmark
     runs-on: windows-latest

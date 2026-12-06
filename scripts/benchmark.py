@@ -219,8 +219,18 @@ def measured_run(command, logfile, scratch):
             finally:
                 if monitor:
                     monitor.close()
+    memory_source = 'Windows process counters' if monitor else 'wait4 ru_maxrss'
+    if sys.platform.startswith('linux'):
+        memory_source = 'wait4 ru_maxrss (fallback, includes pre-exec memory)'
+        if child.returncode in (0, 2):
+            with logfile.open('rb') as stream:
+                stream.seek(max(0, logfile.stat().st_size - 32768))
+                summary = re.search(rb'(?m)^\d+ accepted rows; peak scratch \d+ bytes; VmHWM:[ \t]*(\d+) kB;', stream.read())
+            if summary:
+                peak_rss = int(summary[1]) * 1024
+                memory_source = 'DataDuck /proc/self/status VmHWM'
     return dict(exit_code=child.returncode, elapsed_seconds=round(finished-started, 6),
-                peak_working_set_bytes=peak_rss, peak_commit_bytes=peak_commit or None,
+                peak_working_set_bytes=peak_rss, peak_working_set_source=memory_source, peak_commit_bytes=peak_commit or None,
                 sampled_scratch_bytes=peak_scratch)
 
 
