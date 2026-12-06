@@ -34,6 +34,16 @@ pub(crate) struct ProjectData {
 
 #[cfg(any(windows, test))]
 impl ReportSession {
+    pub fn export_project(&mut self, dest: &Path, progress: &dyn Fn(Phase)) -> Result<PathBuf> {
+        let result = powerbi::write_session(self.project_data()?, dest, progress);
+        if let Err(e) = &result {
+            if e.is::<powerbi::ModelLimit>() {
+                self.export = Err(e.to_string());
+            }
+        }
+        result
+    }
+
     pub fn incompatibility(&self) -> Option<&str> {
         self.export.as_ref().err().map(String::as_str)
     }
@@ -182,7 +192,7 @@ fn render(
         let inf = g.inference(headers.len(), None)?;
         let mut profiler = Profiler::new(&headers, inf, &s)?;
         if retain && incompatibility.is_none() {
-            match minimum_size.add_table(headers.len(), 0).and_then(|()| {
+            match minimum_size.add_headers(&headers).and_then(|()| {
                 headers
                     .iter()
                     .try_for_each(|name| powerbi::validate_profile_names(&g.name, name))
@@ -343,7 +353,7 @@ mod tests {
         let fresh = dir.join("fresh");
         assert!(cli("powerbi", &["export"], &fresh)?);
         let root = dir.join("sessions");
-        let report = create(
+        let mut report = create(
             input_files(&inputs, &root)?,
             dir.join("gui.html"),
             &root,
@@ -356,9 +366,9 @@ mod tests {
             fs::rename(p, p.with_extension("moved"))?;
         }
         let before = crate::sort::PROFILE_SORTS.get();
-        assert!(powerbi::export_session(&report, &fresh, &|_| {}).is_err());
+        assert!(report.export_project(&fresh, &|_| {}).is_err());
         let dest = dir.join("PricesBI");
-        let pbip = powerbi::export_session(&report, &dest, &|_| {})?;
+        let pbip = report.export_project(&dest, &|_| {})?;
         assert!(pbip.is_file());
         assert_eq!(crate::sort::PROFILE_SORTS.get(), before);
         for relative in ["DataDuck/contract.json", "DataDuck/snapshots"] {
@@ -396,7 +406,7 @@ mod tests {
         fs::remove_file(&a)?;
         fs::hard_link(&b, &a)?;
         selection.add(&[c])?;
-        let report = create(
+        let mut report = create(
             selection.inputs()?,
             dir.join("sales.html"),
             &dir.join("sessions"),
@@ -405,7 +415,7 @@ mod tests {
         assert_eq!((report.rows, report.skipped), (2, 0));
 
         let project = dir.join("SalesBI");
-        powerbi::export_session(&report, &project, &|_| {})?;
+        report.export_project(&project, &|_| {})?;
         let snapshot = fs::read_dir(project.join("DataDuck/snapshots"))?
             .next()
             .unwrap()?
@@ -460,6 +470,80 @@ mod tests {
     }
 
     #[test]
+    fn axis_limit_is_checked_before_any_deferred_facts() -> Result<()> {
+        for width in [15_966, 15_967] {
+            let temp = tempfile::tempdir()?;
+            let dir = temp.path();
+            let root = dir.join("sessions");
+            let input = dir.join("wide.csv");
+            let headers: Vec<_> = (0..width).map(|i| format!("Field{i}")).collect();
+            let row = vec!["x"; width].join(",");
+            fs::write(
+                &input,
+                format!("{}\n{row}\ny{}\n", headers.join(","), &row[1..]),
+            )?;
+            let mut report = create(
+                input_files(&[input], &root)?,
+                dir.join("wide.html"),
+                &root,
+                &|_| {},
+            )?;
+            let scratch = report.project_data()?.scratch.path().to_owned();
+            let facts = std::cell::Cell::new(false);
+            let dest = dir.join("WideBI");
+            let export = report.export_project(&dest, &|phase| {
+                if matches!(phase, Phase::WritingFacts(_, _)) {
+                    facts.set(true);
+                }
+            });
+            if width == 15_966 {
+                assert!(export?.is_file() && facts.get());
+                let contract: powerbi::Contract =
+                    serde_json::from_reader(File::open(dest.join("DataDuck/contract.json"))?)?;
+                assert_eq!(contract.tables[0].axes.len(), 1);
+            } else {
+                assert!(export.unwrap_err().is::<powerbi::ModelLimit>());
+                assert!(report.incompatibility().unwrap().contains("16,000"));
+                assert!(!facts.get() && !dest.exists() && !scratch.exists());
+            }
+            assert!(report.html.is_file());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cumulative_field_names_release_scratch_at_dashboard_creation() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        let root = dir.join("sessions");
+        let inputs: Vec<_> = (0..16).map(|i| dir.join(format!("names{i}.csv"))).collect();
+        // Each table is below the name budget and each header fits the UTF-16 limit.
+        let prefix = "h".repeat(16_384);
+        for (i, path) in inputs.iter().enumerate() {
+            let headers: Vec<_> = (0..64).map(|j| format!("{prefix}{i}-{j}")).collect();
+            fs::write(
+                path,
+                format!("{}\n{}\n", headers.join(","), vec!["x"; 64].join(",")),
+            )?;
+        }
+        let scratch = Scratch::new(Some(&root), 1 << 28)?;
+        let run = scratch.path().to_owned();
+        let report = create_with_scratch(
+            input_files(&inputs, &root)?,
+            dir.join("names.html"),
+            scratch,
+            &|_| {},
+        )?;
+        assert_eq!(report.rows, inputs.len() as u64);
+        assert!(report.html.is_file() && !run.exists());
+        assert!(report
+            .incompatibility()
+            .unwrap()
+            .contains("field names exceed 16 MiB"));
+        Ok(())
+    }
+
+    #[test]
     fn header_limit_controls_deferred_export_and_scratch_retention() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let dir = temp.path();
@@ -470,7 +554,7 @@ mod tests {
             fs::write(&input, format!("{at_limit}{ending},Cost\nDuck,2\n"))?;
             let scratch = Scratch::new(Some(&root), 1 << 24)?;
             let run = scratch.path().to_owned();
-            let report = create_with_scratch(
+            let mut report = create_with_scratch(
                 input_files(std::slice::from_ref(&input), &root)?,
                 dir.join(format!("header-{compatible}.html")),
                 scratch,
@@ -481,7 +565,7 @@ mod tests {
             assert_eq!(run.exists(), compatible);
             if compatible {
                 assert!(report.incompatibility().is_none());
-                powerbi::export_session(&report, &dir.join("ValidBI"), &|_| {})?;
+                report.export_project(&dir.join("ValidBI"), &|_| {})?;
             } else {
                 let reason = report.incompatibility().unwrap();
                 assert!(reason.contains("header longer than 32,000 UTF-16 units"));
@@ -505,7 +589,7 @@ mod tests {
         let scratch = Scratch::new(Some(&root), 1 << 24)?;
         let run = scratch.path().to_owned();
         let original_parts = std::cell::RefCell::new(Vec::new());
-        let report = create_with_scratch(
+        let mut report = create_with_scratch(
             input_files(&[first, src, last], &root)?,
             t.path().join("text.html"),
             scratch,
@@ -540,11 +624,12 @@ mod tests {
         assert_eq!((report.rows, report.skipped), (3, 0));
         assert!(!original_parts.borrow().is_empty());
         assert!(!run.exists());
-        let reason = report.incompatibility().unwrap();
+        let reason = report.incompatibility().unwrap().to_owned();
         assert!(reason.contains("text.csv row 2") && reason.contains("Text"));
         let project = t.path().join("TextBI");
         assert_eq!(
-            powerbi::export_session(&report, &project, &|_| {})
+            report
+                .export_project(&project, &|_| {})
                 .unwrap_err()
                 .to_string(),
             reason
@@ -609,15 +694,15 @@ mod tests {
         assert!(!html.exists());
         assert!(!root.read_dir()?.flatten().any(|e| e.path().is_dir()));
         resource::CANCELLED.store(false, Ordering::Relaxed);
-        let report = create(files, html.clone(), &root, &|_| {})?;
+        let mut report = create(files, html.clone(), &root, &|_| {})?;
         let bytes = fs::read(&html)?;
         let dest = t.path().join("CarsBI");
-        assert!(powerbi::export_session(&report, &dest, &stop).is_err());
+        assert!(report.export_project(&dest, &stop).is_err());
         assert!(!dest.exists());
         assert_eq!(fs::read(html)?, bytes);
         assert!(report.project_data()?.scratch.path().exists());
         resource::CANCELLED.store(false, Ordering::Relaxed);
-        assert!(powerbi::export_session(&report, &dest, &|_| {})?.is_file());
+        assert!(report.export_project(&dest, &|_| {})?.is_file());
         Ok(())
     }
     // Opt-in fixture runner also leaves a deferred project for external Microsoft validators.
@@ -634,7 +719,7 @@ mod tests {
         let copy = t.path().join("Automobile-Dataset.xlsx");
         fs::copy(&input, &copy)?;
         let root = t.path().join("sessions");
-        let report = create(
+        let mut report = create(
             input_files(std::slice::from_ref(&copy), &root)?,
             output.join("Automobile-Dataset.html"),
             &root,
@@ -663,7 +748,7 @@ mod tests {
         })?;
         fs::rename(&copy, copy.with_extension("moved"))?;
         let sorts = crate::sort::PROFILE_SORTS.get();
-        powerbi::export_session(&report, &output.join("Automobile-DatasetBI"), &|_| {})?;
+        report.export_project(&output.join("Automobile-DatasetBI"), &|_| {})?;
         assert_eq!(crate::sort::PROFILE_SORTS.get(), sorts);
         Ok(())
     }

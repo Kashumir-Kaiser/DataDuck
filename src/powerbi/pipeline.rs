@@ -106,17 +106,11 @@ fn prepare(
         .collect();
     let mut list = Vec::new();
     let mut used = BTreeSet::new();
-    let mut names_bytes = 0usize;
     let mut minimum_size = super::ModelSize::new();
     for group in groups {
         resource::check_cancel()?;
         let names = headers(group)?;
-        names_bytes += names.iter().map(|s| s.len()).sum::<usize>();
-        ensure!(
-            names_bytes <= 16 << 20,
-            "Power BI model field names exceed 16 MiB; select fewer columns in the source recipe"
-        );
-        minimum_size.add_table(names.len(), 0)?;
+        minimum_size.add_headers(&names)?;
         let id = table_id(&names);
         let old = if updating {
             Some(
@@ -306,13 +300,22 @@ fn process_table(
         }
         profile = profiler.finish()?;
     }
-    let table = write_table(
+    record_profile(&profile, &mut table, updating, writer)?;
+    let pending = if updating {
+        None
+    } else {
+        Some(planner::plan(
+            &profile,
+            &mut table,
+            &rules,
+            chosen,
+            writer.decisions(),
+        )?)
+    };
+    finish_table(
         &group,
-        table,
-        &profile,
-        &rules,
-        chosen,
-        updating,
+        &mut table,
+        pending,
         order.as_deref(),
         helpers,
         dest,
@@ -321,19 +324,12 @@ fn process_table(
     Ok((table, profile))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn write_table(
-    group: &Group,
-    mut table: Table,
+fn record_profile(
     profile: &Profile,
-    rules: &TableRules,
-    chosen: bool,
+    table: &mut Table,
     updating: bool,
-    order: Option<&[usize]>,
-    write_facts: bool,
-    dest: &Path,
     writer: &mut SnapshotWriter,
-) -> Result<Table> {
+) -> Result<()> {
     profile.columns.try_for_each(|_, c| {
         writer.profile(&table.name, c, profile.rows)?;
         if !updating {
@@ -346,21 +342,21 @@ fn write_table(
             });
         }
         Ok(())
-    })?;
-    let pending = if updating {
-        None
-    } else {
-        Some(planner::plan(
-            profile,
-            &mut table,
-            rules,
-            chosen,
-            writer.decisions(),
-        )?)
-    };
+    })
+}
+
+fn finish_table(
+    group: &Group,
+    table: &mut Table,
+    pending: Option<planner::Pending>,
+    order: Option<&[usize]>,
+    write_facts: bool,
+    dest: &Path,
+    writer: &mut SnapshotWriter,
+) -> Result<()> {
     let pairs = pending.as_ref().map(|p| p.pairs()).unwrap_or_default();
     let support = if write_facts {
-        let mut facts = FactWriter::new(dest, &table, &pairs)?;
+        let mut facts = FactWriter::new(dest, table, &pairs)?;
         for part in &group.parts {
             part.replay(order, |r| facts.row(r, &part.source))?;
         }
@@ -369,9 +365,9 @@ fn write_table(
         Vec::new()
     };
     if let Some(p) = pending {
-        p.finish(&mut table, &support, writer.decisions())?;
+        p.finish(table, &support, writer.decisions())?;
     }
-    Ok(table)
+    Ok(())
 }
 
 pub(crate) fn run(command: Command, mem: &resource::MemoryGuard) -> Result<bool> {
@@ -527,13 +523,12 @@ pub(crate) fn run(command: Command, mem: &resource::MemoryGuard) -> Result<bool>
 
 /// Create a fresh project exclusively from the published dashboard's private session.
 #[cfg(any(windows, test))]
-pub(crate) fn export_session(
-    report: &crate::dashboard::ReportSession,
+pub(crate) fn write_session(
+    session: &crate::dashboard::ProjectData,
     dest: &Path,
     progress: &dyn Fn(crate::dashboard::Phase),
 ) -> Result<PathBuf> {
     use crate::dashboard::Phase;
-    let session = report.project_data()?;
     progress(Phase::PlanningProject);
     let stage = Stage::open(dest, false, None)?;
     let (plans, chosen) = prepare(&session.groups, &ChartConfig::load(None)?, None)?;
@@ -546,34 +541,56 @@ pub(crate) fn export_session(
         template_version: 1,
         tables: Vec::new(),
     };
-    for (i, ((plan, group), profile)) in plans
-        .into_iter()
-        .zip(&session.groups)
-        .zip(&session.summaries)
-        .enumerate()
-    {
+    let mut pending = Vec::new();
+    let mut model_size = super::ModelSize::new();
+    for ((plan, group), profile) in plans.iter().zip(&session.groups).zip(&session.summaries) {
         session.scratch.check()?;
-        progress(Phase::WritingFacts(i + 1, session.groups.len()));
-        let selected = chosen.contains(&plan.id);
-        let table = Table {
-            id: plan.id,
+        let mut table = Table {
+            id: plan.id.clone(),
             name: group.name.clone(),
             fields: vec![],
             axes: vec![],
             charts: vec![],
         };
-        contract.tables.push(write_table(
-            group,
+        record_profile(profile, &mut table, false, &mut snapshot)?;
+        // Only selected tables generate axes. Other tables stream their decisions
+        // during the fact pass to keep the audit in its original table order.
+        pending.push(if chosen.contains(&plan.id) {
+            Some(planner::plan(
+                profile,
+                &mut table,
+                &plan.rules,
+                true,
+                snapshot.decisions(),
+            )?)
+        } else {
+            None
+        });
+        model_size.add_table(table.fields.len(), table.axes.len())?;
+        contract.tables.push(table);
+    }
+    for (i, (table, planned)) in contract.tables.iter_mut().zip(pending).enumerate() {
+        session.scratch.check()?;
+        progress(Phase::WritingFacts(i + 1, session.groups.len()));
+        let charts = match planned {
+            Some(charts) => charts,
+            None => planner::plan(
+                &session.summaries[i],
+                table,
+                &plans[i].rules,
+                false,
+                snapshot.decisions(),
+            )?,
+        };
+        finish_table(
+            &session.groups[i],
             table,
-            profile,
-            &plan.rules,
-            selected,
-            false,
+            Some(charts),
             None,
             true,
             stage.snapshot(),
             &mut snapshot,
-        )?);
+        )?;
     }
     snapshot.finish()?;
     progress(Phase::PublishingProject);

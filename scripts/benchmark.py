@@ -190,9 +190,9 @@ def wait_for_completion(child):
     """Timestamp process exit independently of the periodic filesystem and memory samples."""
     if os.name == 'nt':
         child.wait()
-        return time.monotonic(), 0
+        return time.perf_counter(), 0
     _, status, usage = os.wait4(child.pid, 0)
-    finished = time.monotonic()
+    finished = time.perf_counter()
     child.returncode = os.waitstatus_to_exitcode(status)
     return finished, usage.ru_maxrss * (1 if sys.platform == 'darwin' else 1024)
 
@@ -200,7 +200,7 @@ def wait_for_completion(child):
 def measured_run(command, logfile, scratch):
     peak_rss = peak_scratch = peak_commit = 0
     with logfile.open('w', encoding='utf-8') as log:
-        started = time.monotonic()
+        started = time.perf_counter()
         with subprocess.Popen(command, stdout=log, stderr=log) as child, ThreadPoolExecutor(max_workers=1) as executor:
             completion = executor.submit(wait_for_completion, child)
             monitor = WindowsMemory(child.pid) if os.name == 'nt' else None

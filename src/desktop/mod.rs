@@ -3,7 +3,7 @@ mod native;
 
 use crate::dashboard::{self, Phase, ReportSession};
 use crate::discovery::SelectionManifest;
-use crate::{gui_scratch, naming, powerbi, resource};
+use crate::{gui_scratch, naming, resource};
 use anyhow::{ensure, Context, Result};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -22,7 +22,7 @@ enum Mode {
     Selection,
     Picking,
     BuildingHtml,
-    Ready(Arc<ReportSession>),
+    Ready(Box<ReportSession>),
     BuildingProject,
     Complete,
 }
@@ -230,13 +230,13 @@ async fn create(app: AppHandle, name: String) -> Reply<Published> {
     s.result = Some(result.clone());
     s.files = Default::default();
     s.summary = Selection::default();
-    s.mode = Mode::Ready(Arc::new(report));
+    s.mode = Mode::Ready(Box::new(report));
     Ok(result)
 }
 #[tauri::command]
 async fn project(app: AppHandle, name: String) -> Reply<Published> {
     let launcher = app.state::<Launcher>();
-    let (report, dest) = {
+    let (mut report, dest) = {
         let mut s = launcher.session.lock().unwrap();
         let Mode::Ready(report) = &s.mode else {
             return Err("Create a dashboard first.".into());
@@ -248,8 +248,9 @@ async fn project(app: AppHandle, name: String) -> Reply<Published> {
             return Err("Enter a valid Windows project folder name.".into());
         }
         let dest = crate::parent(&report.html).join(&name);
-        let report = Arc::clone(report);
-        s.mode = Mode::BuildingProject;
+        let Mode::Ready(report) = std::mem::replace(&mut s.mode, Mode::BuildingProject) else {
+            unreachable!()
+        };
         resource::CANCELLED.store(false, Ordering::Relaxed);
         (report, dest)
     };
@@ -257,7 +258,7 @@ async fn project(app: AppHandle, name: String) -> Reply<Published> {
     tauri::async_runtime::spawn_blocking(move || {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             naming::check_available(&dest)?;
-            powerbi::export_session(&report, &dest, &|p| progress(&worker_app, p))
+            report.export_project(&dest, &|p| progress(&worker_app, p))
         }))
         .map_err(|_| anyhow::anyhow!("Power BI export was interrupted."))
         .and_then(|result| result);
@@ -276,6 +277,12 @@ async fn project(app: AppHandle, name: String) -> Reply<Published> {
                 let result = s.result.as_mut().unwrap();
                 result.project = Some(path);
                 result.project_name = name;
+                Ok(result.clone())
+            }
+            Err(_) if report.incompatibility().is_some() => {
+                s.mode = Mode::Complete;
+                let result = s.result.as_mut().unwrap();
+                result.unavailable = report.incompatibility().map(error);
                 Ok(result.clone())
             }
             Err(e) => {

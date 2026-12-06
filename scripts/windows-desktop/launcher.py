@@ -185,6 +185,7 @@ class Job:
                         webview2_process_kinds=sorted(self.kinds))
         finally:
             self.kernel.CloseHandle(self.handle)
+            self.handle = None
 
 
 class Launcher:
@@ -325,31 +326,65 @@ def verify_picker(app, work):
     app.button('Choose files').wait('visible enabled')
 
 
-def verify_wide_dashboard(app, work, scratch):
+def verify_wide_dashboard(app, work, scratch, width, with_axis):
     source = work/'wide.csv'
-    width = 16_000
-    source.write_text(','.join(f'Field{i}' for i in range(width)) + '\n' + ','.join(['x'] * width) + '\n')
+    headers = ','.join(f'Field{i}' for i in range(width))
+    constant_fields = ',x' * (width - 1)
+    data = f'{headers}\nx{constant_fields}\n'
+    if with_axis:
+        data += f'y{constant_fields}\n'
+    source.write_text(data)
     previous_runs = set(scratch.glob('dataduck-*'))
     app.pick([source])
-    app.click('Create dashboard')
+    html = source.with_suffix('.html')
+    elapsed = app.publish('Create dashboard', work, html, 60)
     app.button('Open dashboard').wait('visible enabled', timeout=60)
-    app.text('16,000 columns and tables').wait('visible')
+    if with_axis:
+        app.click('Create Power BI project')
+    app.text('16,000 columns and tables').wait('visible', timeout=60)
     app.text('Temporary data released.').wait('visible')
     assert not app.button('Create Power BI project').is_enabled()
     assert set(scratch.glob('dataduck-*')) <= previous_runs
-    assert 'Field15999' in source.with_suffix('.html').read_text(encoding='utf-8')
+    assert f'Field{width - 1}' in html.read_text(encoding='utf-8')
     app.click('New report')
     app.button('Choose files').wait('visible enabled')
+    return elapsed
 
 
-def gui_run(exe, inputs, expected, case, move_input=False, desktop_fixture=None):
+@contextmanager
+def measured_launcher(exe):
     app = Launcher(exe)
     job = None
     try:
         job = Job(app.process.pid)
+        yield app, job
+    except BaseException:
+        app.diagnostics()
+        raise
+    finally:
+        if job and job.handle:
+            job.running.set()
+            job.worker.join()
+            job.kernel.CloseHandle(job.handle)
+        app.close(strict=sys.exc_info()[0] is None)
+
+
+def launcher_metrics(app, job):
+    metrics = job.finish()
+    app.log.seek(0)
+    peaks = re.findall(rb'Peak session scratch: (\d+) bytes', app.log.read())
+    if len(peaks) != 1:
+        raise ValueError(f'Expected one dashboard scratch measurement, found {peaks!r}')
+    metrics['peak_scratch_bytes'] = int(peaks[0])
+    if not metrics['sampled_peak_simultaneous_private_working_set']:
+        raise ValueError('Missing Windows private working-set counter')
+    return metrics
+
+
+def gui_run(exe, inputs, expected, case, move_input=False, desktop_fixture=None):
+    with measured_launcher(exe) as (app, job):
         if move_input:
             verify_picker(app,inputs.parent)
-            verify_wide_dashboard(app,inputs.parent,job.scratch)
         files = [desktop_fixture] if desktop_fixture else sorted(inputs.iterdir())
         # Explorer truncates very long *typed* paths in its filename edit.
         # These are genuine multi-selections, accumulated through Add files.
@@ -379,25 +414,9 @@ def gui_run(exe, inputs, expected, case, move_input=False, desktop_fixture=None)
         assert project.is_file()
         app.click('New report')
         app.button('Choose files').wait('visible enabled')
-        metrics = job.finish()
-        job = None
-        app.log.seek(0)
-        peak = re.search(rb'Peak session scratch: (\d+) bytes',app.log.read())
-        if peak:
-            metrics['peak_scratch_bytes'] = int(peak[1])
-        if not metrics['sampled_peak_simultaneous_private_working_set']:
-            raise ValueError('Missing Windows private working-set counter')
-        if case and not peak:
-            raise ValueError('Missing engine scratch high-water mark')
-        return dict(startup_seconds=app.startup,html_seconds=html_time,powerbi_seconds=project_time,**metrics)
-    except BaseException:
-        app.diagnostics()
-        raise
-    finally:
-        if job and job.handle:
-            job.running.set()
-            job.worker.join()
-        app.close(strict=sys.exc_info()[0] is None)
+        return dict(startup_seconds=app.startup, html_seconds=html_time, powerbi_seconds=project_time,
+                    **launcher_metrics(app, job))
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -428,7 +447,16 @@ def main():
             inputs = root/'inputs'
             inputs.mkdir()
             (inputs/'January.csv').write_text('Make,Price\nAlpha,2\nBeta,4\nGamma,6\n')
-            results['runs'].append(gui_run(exe,inputs,3,None,move_input=True))
+            small = gui_run(exe,inputs,3,None,move_input=True)
+            results['runs'].append(dict(case='three-row', **small))
+            for case, width, with_axis in [('wide', 16_000, False), ('wide-one-axis', 15_967, True)]:
+                folder = root/case
+                folder.mkdir()
+                with measured_launcher(exe) as (app, job):
+                    elapsed = verify_wide_dashboard(app, folder, job.scratch, width, with_axis)
+                    wide = launcher_metrics(app, job)
+                    assert wide['peak_scratch_bytes'] > small['peak_scratch_bytes']
+                    results['runs'].append(dict(case=case, startup_seconds=app.startup, html_seconds=elapsed, **wide))
         else:
             for case in ('csv','xlsx','many','sparse'):
                 with tempfile.TemporaryDirectory(dir=root) as run:

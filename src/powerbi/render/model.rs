@@ -114,24 +114,39 @@ const COORDINATES: &[(&str, &str, ImportType)] = &[
     ("Source row", "Row", ImportType::Whole),
 ];
 
-pub(crate) struct ModelSize(usize);
+pub(crate) struct ModelSize {
+    objects: usize,
+    name_bytes: usize,
+}
 
 impl ModelSize {
     pub fn new() -> Self {
-        Self(
-            AUDIT_TABLES
+        Self {
+            objects: AUDIT_TABLES
                 .iter()
                 .map(|(_, _, schema)| 1 + schema.len())
                 .sum(),
-        )
+            name_bytes: 0,
+        }
+    }
+
+    pub fn add_headers(&mut self, names: &[String]) -> Result<()> {
+        self.name_bytes += names.iter().map(String::len).sum::<usize>();
+        anyhow::ensure!(
+            self.name_bytes <= 16 << 20,
+            crate::powerbi::ModelLimit("Power BI model field names exceed 16 MiB; select fewer columns in the source recipe")
+        );
+        self.add_table(names.len(), 0)
     }
 
     pub fn add_table(&mut self, fields: usize, axes: usize) -> Result<()> {
         let fact_columns = fields + COORDINATES.len() + axes;
-        self.0 += 1 + fact_columns + axes * (1 + AXIS_COLS.len());
+        self.objects += 1 + fact_columns + axes * (1 + AXIS_COLS.len());
         anyhow::ensure!(
-            self.0 <= crate::powerbi::MODEL_LIMIT,
-            "project exceeds the Power BI model-wide limit of 16,000 columns and tables"
+            self.objects <= crate::powerbi::MODEL_LIMIT,
+            crate::powerbi::ModelLimit(
+                "project exceeds the Power BI model-wide limit of 16,000 columns and tables"
+            )
         );
         Ok(())
     }

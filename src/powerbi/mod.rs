@@ -1,5 +1,5 @@
 #[cfg(any(windows, test))]
-pub(crate) use pipeline::export_session;
+pub(crate) use pipeline::write_session;
 mod facts;
 pub(crate) use facts::validate_profile_names;
 mod pipeline;
@@ -13,6 +13,17 @@ use crate::profile::{CalendarSpec, HistogramSpec, ImportType, Type};
 use serde::{Deserialize, Serialize};
 
 const MODEL_LIMIT: usize = 16_000;
+
+#[derive(Debug)]
+pub(crate) struct ModelLimit(pub(super) &'static str);
+
+impl std::fmt::Display for ModelLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for ModelLimit {}
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Contract {
