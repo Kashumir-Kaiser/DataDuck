@@ -8,7 +8,9 @@
   <script src="app.js" defer></script>
 </head>
 <body>
-  <header><img src="duck.png" alt="" width="38" height="38"><h1>DataDuck</h1></header>
+  <header><img src="duck.png" alt="" width="38" height="38"><h1>DataDuck</h1>
+    <button class="link" id="back" hidden>Back to report</button>
+  </header>
   <main>
     <form id="form">
       <h2 id="inputs">Input files</h2>
@@ -32,12 +34,43 @@
         <label for="projectName">Power BI project folder</label>
         <input id="projectName" spellcheck="false" aria-describedby="projectError">
         <p class="error" role="status" id="projectError"></p>
+      </div>
+      <h2 id="projectTitle" hidden></h2>
+      <div class="actions" id="resultActions">
         <button id="createProject" class="primary">Create Power BI project</button>
+        <button id="openProject" class="primary" hidden>Open project</button>
+        <button id="showFolder" hidden>Show in folder</button>
+        <button id="clean">Clean data</button>
       </div>
-      <div id="projectReady" hidden><h2 id="projectTitle"></h2>
-        <div class="actions"><button id="openProject" class="primary">Open project</button><button id="showFolder">Show in folder</button></div>
+      <div class="new"><button id="newReport">New report</button><span>Starting a new report or closing DataDuck clears temporary data.</span></div>
+    </section>
+    <section id="cleanPreview" aria-labelledby="cleanSummary" hidden>
+      <h2 tabindex="-1" id="cleanSummary"></h2>
+      <p class="hint">Each table keeps the first matching row. Your reports stay unchanged.</p>
+      <p class="notice" id="omissions" hidden></p>
+      <dl class="metrics">
+        <div><dt>Duplicates removed</dt><dd id="duplicates"></dd></div>
+        <div><dt>Empty rows removed</dt><dd id="empty"></dd></div>
+        <div><dt>NULLs cleared</dt><dd id="nulls"></dd></div>
+        <div><dt>Invalid cells cleared</dt><dd id="invalid"></dd></div>
+        <div><dt>Values trimmed</dt><dd id="trimmed"></dd></div>
+        <div><dt>NA, N/A, #N/A found</dt><dd id="ambiguous"></dd></div>
+      </dl>
+      <div class="saveLabel">
+        <label for="cleanName">Cleaned file name</label><span class="hint">Beside the dashboard</span>
       </div>
-      <div class="new"><button id="newReport">New report</button><span id="release">New report releases temporary data.</span></div>
+      <input id="cleanName" autocomplete="off" spellcheck="false" aria-describedby="cleanHint">
+      <p class="hint" id="cleanHint"></p>
+      <div class="actions">
+        <button id="xlsx" class="primary" aria-describedby="xlsxError">Download Excel (.xlsx)</button>
+        <button id="csv" aria-describedby="csvHint">Download CSV</button>
+      </div>
+      <p class="notice" id="xlsxError"></p>
+      <p class="hint" id="csvHint"><span id="excelHint">Choose XLSX for Google Sheets. </span>Use CSV for scripts. Spreadsheet apps may run formulas in CSV files.</p>
+      <div id="saved" hidden>
+        <p id="savedPath" role="status" tabindex="-1"></p>
+        <button class="link" id="showClean">Show cleaned file in folder</button>
+      </div>
     </section>
     <div id="busy" hidden><span class="spinner" aria-hidden="true"></span><span id="progress" role="status"></span><button id="cancel">Cancel</button></div>
     <p class="error" id="error" role="alert"></p>

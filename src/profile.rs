@@ -597,7 +597,11 @@ impl Profiler {
                 .get_mut(c.col)
                 .context("cell outside table during profiling")?;
             if c.kind == Kind::Missing {
-                *t.reasons.entry(c.value.clone()).or_default() += 1;
+                if let Some(count) = t.reasons.get_mut(c.value.as_str()) {
+                    *count += 1;
+                } else {
+                    t.reasons.insert(c.value.clone(), 1);
+                }
                 continue;
             }
             if self.powerbi
@@ -654,6 +658,8 @@ impl Profiler {
         let len = inputs.len();
         let mut pos = 0;
         let mut active: Option<Reduction> = None;
+        #[cfg(test)]
+        crate::sort::PROFILE_SORTS.set(crate::sort::PROFILE_SORTS.get() + 1);
         sorter.finish(|group, key, weight| {
             let group = group as usize;
             while pos < group {

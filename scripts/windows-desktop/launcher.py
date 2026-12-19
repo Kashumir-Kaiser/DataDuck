@@ -7,6 +7,7 @@ the executable. Windows UI Automation drives the visible launcher controls.
 import argparse
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from contextlib import contextmanager
+import csv
 import ctypes
 import json
 import mmap
@@ -230,7 +231,8 @@ class Launcher:
             return elapsed(self.process, timeout)
 
     def edit(self, label):
-        ident = 'name' if label=='Dashboard name' else 'projectName'
+        ident = {'Dashboard name': 'name', 'Power BI project folder': 'projectName',
+                 'Cleaned file name': 'cleanName'}[label]
         control = self.window.child_window(auto_id=ident,control_type='Edit')
         if control.exists(timeout=.5):
             return control
@@ -342,13 +344,41 @@ def verify_wide_dashboard(app, work, scratch, width, with_axis):
     if with_axis:
         app.click('Create Power BI project')
     app.text('16,000 columns and tables').wait('visible', timeout=60)
-    app.text('Temporary data released.').wait('visible')
     assert not app.button('Create Power BI project').is_enabled()
-    assert set(scratch.glob('dataduck-*')) <= previous_runs
+    assert set(scratch.glob('dataduck-*')) - previous_runs
     assert f'Field{width - 1}' in html.read_text(encoding='utf-8')
+    # Both early and deferred Power BI limits must still allow cleaned downloads.
+    app.window.maximize()
+    app.click('Clean data')
+    cleaned = work/'wide-cleaned.csv'
+    app.publish('Download CSV', work, cleaned, 60)
+    assert cleaned.read_text(encoding='utf-8') == data
+    app.click('Back to report')
     app.click('New report')
     app.button('Choose files').wait('visible enabled')
+    assert set(scratch.glob('dataduck-*')) <= previous_runs
     return elapsed
+
+
+def verify_clean_download(app, inputs):
+    app.window.maximize()
+    app.click('Clean data')
+    # The heading can be exposed as either text or a heading by WebView2.
+    app.window.child_window(title_re='^2 of 3 rows kept', found_index=0).wait('visible', timeout=20)
+    app.button('Download CSV').wait('visible enabled')
+    assert app.edit('Cleaned file name').get_value() == 'Prices-cleaned'
+    existing = inputs/'Prices-cleaned.csv'
+    existing.write_bytes(b'keep me')
+    app.click('Download CSV')
+    app.text('already exists').wait('visible')
+    assert existing.read_bytes() == b'keep me'
+    app.enter('Cleaned file name', 'for-scripts')
+    cleaned = inputs/'for-scripts.csv'
+    app.publish('Download CSV', inputs, cleaned, 20)
+    with cleaned.open(encoding='utf-8', newline='') as stream:
+        assert list(csv.reader(stream)) == [['Make', 'Price'], ['Alpha', '2'], ['Gamma', '']]
+    app.click('Back to report')
+    app.text('3 accepted rows').wait('visible')
 
 
 @contextmanager
@@ -402,6 +432,7 @@ def gui_run(exe, inputs, expected, case, move_input=False, desktop_fixture=None)
         if move_input:
             app.text('Partial report · 3 accepted rows · 1 rejected row').wait('visible')
             files[0].rename(files[0].with_suffix('.moved'))
+            verify_clean_download(app, inputs)
             (inputs/'PricesBI').mkdir()
             app.click('Create Power BI project')
             app.text('already exists').wait('visible')
@@ -413,6 +444,17 @@ def gui_run(exe, inputs, expected, case, move_input=False, desktop_fixture=None)
         project_time = app.publish('Create Power BI project', inputs, project, timeout)
         app.button('Open project').wait('visible enabled',timeout=45)
         assert project.is_file()
+        if move_input:
+            # The optional cleaning step must leave both original copies in the project.
+            fact, = project.parent.glob('DataDuck/snapshots/*/fact-*.csv')
+            with fact.open(encoding='utf-8', newline='') as stream:
+                assert [row['F0001'] for row in csv.DictReader(stream)] == ['Alpha', 'Alpha', 'Gamma']
+            # Reopen the same preview and save a second format after publication.
+            app.click('Clean data')
+            app.button('Download Excel').wait('visible enabled')
+            assert app.edit('Cleaned file name').get_value() == 'for-scripts'
+            app.publish('Download Excel', inputs, inputs/'for-scripts.xlsx', 20)
+            app.click('Back to report')
         app.click('New report')
         app.button('Choose files').wait('visible enabled')
         return dict(startup_seconds=app.startup, html_seconds=html_time, powerbi_seconds=project_time,
@@ -447,7 +489,7 @@ def main():
         elif not args.benchmark:
             inputs = root/'inputs'
             inputs.mkdir()
-            (inputs/'January.csv').write_text('Make,Price\nAlpha,2\nBeta,4\nGamma,6\nBroken,"7"x\n')
+            (inputs/'January.csv').write_text('Make,Price\nAlpha,2\nAlpha,2\nGamma,NULL\nBroken,"7"x\n')
             small = gui_run(exe,inputs,3,None,move_input=True)
             results['runs'].append(dict(case='three-row', **small))
             for case, width, with_axis in [('wide', 16_000, False), ('wide-one-axis', 15_967, True)]:

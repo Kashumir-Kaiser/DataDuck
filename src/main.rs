@@ -1,3 +1,7 @@
+#[cfg(any(windows, test))]
+mod clean;
+#[cfg(any(windows, test))]
+mod clean_export;
 mod dashboard;
 mod delimited;
 #[cfg(windows)]
@@ -771,7 +775,7 @@ fn remap(r: &mut Row, m: &[usize]) {
     }
     r.cells.sort_unstable_by_key(|c| c.col);
 }
-fn write_csv(w: &mut csv::Writer<VolumeWriter<File>>, r: &Row) -> Result<()> {
+fn write_csv(w: &mut csv::Writer<impl Write>, r: &Row) -> Result<()> {
     let mut cells = r.cells.iter().peekable();
     w.write_record((0..r.width).map(|i| match cells.peek() {
         Some(c) if c.col == i => {
@@ -881,7 +885,7 @@ impl Part {
     fn replay(
         &self,
         order: Option<&[usize]>,
-        mut visit: impl FnMut(&Row) -> Result<()>,
+        mut visit: impl FnMut(&mut Row) -> Result<()>,
     ) -> Result<()> {
         let (mut map, _): (Vec<usize>, serde::de::IgnoredAny) =
             serde_json::from_reader(BufReader::new(self.hints.open()?))?;

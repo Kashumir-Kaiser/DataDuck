@@ -11,11 +11,13 @@ let validating = false;
 let validationPending = false;
 
 function controls() {
-  for (const id of ['choose','add','clear','newReport','openDashboard','openProject','showFolder']) el(id).disabled = locked;
+  for (const id of ['choose','add','clear','newReport','openDashboard','openProject','showFolder',
+                    'clean','cleanName','back','csv','showClean']) el(id).disabled = locked;
   for (const id of ['change','name']) el(id).disabled = locked || !selection.count;
   el('create').disabled = true;
   el('projectName').disabled = locked || Boolean(published?.unavailable);
   el('createProject').disabled = el('projectName').disabled;
+  el('xlsx').disabled = locked || Boolean(published?.cleaning?.xlsx_error);
 }
 
 function invalidateValidation() {
@@ -63,21 +65,61 @@ function drawSelection(value) {
   el('result').hidden = true;
 }
 
-function drawResult(result) {
+function count(value, label) {
+  return value.toLocaleString() + ' ' + label + (value === 1 ? '' : 's');
+}
+
+function totals(result, includeAccepted = true) {
+  const parts = [];
+  if (result.partial) parts.push('Partial report');
+  if (includeAccepted) parts.push(count(result.rows, 'accepted row'));
+  if (result.rejected_rows) parts.push(count(result.rejected_rows, 'rejected row'));
+  if (result.skipped) parts.push(count(result.skipped, 'skipped source'));
+  return parts.join(' · ');
+}
+
+function showPreview(visible) {
+  el('result').hidden = visible;
+  el('cleanPreview').hidden = !visible;
+  el('back').hidden = !visible;
+}
+
+function drawPreview(result) {
+  const summary = result.cleaning;
+  showPreview(true);
+  el('cleanSummary').textContent = summary.cleaned.toLocaleString() + ' of ' + count(summary.rows, 'row') + ' kept';
+  el('omissions').hidden = !result.partial;
+  el('omissions').textContent = totals(result, false) + ' · See the dashboard’s source audit.';
+  for (const id of ['duplicates','empty','nulls','invalid','trimmed','ambiguous']) {
+    el(id).textContent = summary[id].toLocaleString();
+  }
+  el('ambiguous').className = summary.ambiguous ? 'notice' : '';
+  el('cleanName').value = result.clean_name;
+  el('cleanHint').textContent = summary.tables === 1
+    ? 'The file extension is added automatically.'
+    : count(summary.tables, 'table') + ' · One workbook or a folder with one CSV per table.';
+  el('xlsxError').textContent = summary.xlsx_error || '';
+  el('excelHint').hidden = Boolean(summary.xlsx_error);
+  el('xlsx').className = summary.xlsx_error ? '' : 'primary';
+  el('csv').className = summary.xlsx_error ? 'primary' : '';
+  el('saved').hidden = !result.saved;
+  el('savedPath').textContent = result.saved ? 'Saved ' + result.saved : '';
+  el(result.saved ? 'savedPath' : 'cleanSummary').focus();
+}
+
+function drawResult(result, command) {
   published = result;
   el('form').hidden = true;
-  el('result').hidden = false;
+  if (command === 'clean' || command === 'save_clean') return drawPreview(result);
+  showPreview(false);
   el('report').textContent = result.name;
-  el('totals').textContent = (result.partial ? 'Partial report · ' : '') +
-    result.rows.toLocaleString() + (result.rows === 1 ? ' accepted row' : ' accepted rows') +
-    (result.rejected_rows ? ' · ' + result.rejected_rows.toLocaleString() + (result.rejected_rows === 1 ? ' rejected row' : ' rejected rows') : '') +
-    (result.skipped ? ' · ' + result.skipped.toLocaleString() + (result.skipped === 1 ? ' skipped source' : ' skipped sources') : '');
-  el('projectName').value = result.project_name;
+  el('totals').textContent = totals(result);
+  if (command === 'create') el('projectName').value = result.project_name;
   el('projectError').textContent = result.unavailable || '';
   el('export').hidden = Boolean(result.project);
-  el('projectReady').hidden = !result.project;
+  el('createProject').hidden = Boolean(result.project);
+  for (const id of ['projectTitle','openProject','showFolder']) el(id).hidden = !result.project;
   el('projectTitle').textContent = result.project_name + '.pbip';
-  el('release').textContent = (result.project || result.unavailable) ? 'Temporary data released.' : 'New report releases temporary data.';
   el('report').focus();
 }
 
@@ -93,8 +135,9 @@ async function action(fn) {
 }
 
 const stages = { ReadingWorkbook: 'Reading workbook', ReadingText: 'Reading delimited file', Profiling: 'Profiling table',
-  WritingHtml: 'Writing dashboard', PlanningProject: 'Planning Power BI project', WritingFacts: 'Writing table', PublishingProject: 'Publishing project' };
-async function runJob(command, name, initial) {
+  WritingHtml: 'Writing dashboard', PlanningProject: 'Planning Power BI project', WritingFacts: 'Writing table',
+  PublishingProject: 'Publishing project', Cleaning: 'Cleaning table', WritingClean: 'Saving cleaned table' };
+async function runJob(command, args, initial) {
   el('busy').hidden = false;
   el('progress').textContent = initial;
   el('cancel').disabled = false;
@@ -110,11 +153,11 @@ async function runJob(command, name, initial) {
     } finally { if (active) timer = setTimeout(poll, 250); }
   }
   timer = setTimeout(poll, 250);
-  try { drawResult(await invoke(command, { name })); }
+  try { drawResult(await invoke(command, args), command); }
   catch (e) {
-    const target = command === 'project' ? 'projectError' : 'nameError';
+    const target = command === 'project' ? 'projectError' : 'error';
     el(target).textContent = String(e);
-    if (command === 'create') el('error').textContent = String(e);
+    el(target).scrollIntoView({ block: 'nearest' });
   } finally { active = false; clearTimeout(timer); el('busy').hidden = true; }
 }
 
@@ -138,14 +181,26 @@ el('name').oninput = event => {
 el('name').onblur = () => { if (!manual) el('name').value = selection.automatic; };
 el('form').onsubmit = event => {
   event.preventDefault();
-  if (!el('create').disabled) action(() => runJob('create', manual, 'Preparing dashboard'));
+  if (!el('create').disabled) return action(() => runJob('create', { name: manual }, 'Preparing dashboard'));
 };
-el('createProject').onclick = () => action(() => runJob('project', el('projectName').value, 'Planning Power BI project'));
+el('createProject').onclick = () => action(() => runJob('project', { name: el('projectName').value }, 'Planning Power BI project'));
+el('clean').onclick = () => action(() => {
+  if (!published.cleaning) return runJob('clean', {}, 'Checking for duplicates and missing values');
+  showPreview(true);
+  el('cleanSummary').focus();
+});
+el('back').onclick = () => action(() => {
+  showPreview(false);
+  el('report').focus();
+});
+for (const format of ['xlsx','csv']) {
+  el(format).onclick = () => action(() => runJob('save_clean', { format, name: el('cleanName').value }, 'Saving cleaned data'));
+}
 el('cancel').onclick = async () => {
   el('cancel').disabled = true;
   el('progress').textContent = 'Cancelling…';
   await invoke('cancel');
 };
-for (const [id,target] of [['openDashboard','dashboard'],['openProject','project'],['showFolder','folder']]) {
+for (const [id,target] of [['openDashboard','dashboard'],['openProject','project'],['showFolder','folder'],['showClean','cleanFolder']]) {
   el(id).onclick = () => action(() => invoke('open', { target }));
 }

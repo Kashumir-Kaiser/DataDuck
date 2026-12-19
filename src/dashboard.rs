@@ -14,6 +14,10 @@ pub(crate) enum Phase {
     WritingFacts(usize, usize),
     #[cfg(any(windows, test))]
     PublishingProject,
+    #[cfg(any(windows, test))]
+    Cleaning(usize, usize),
+    #[cfg(any(windows, test))]
+    WritingClean(usize, usize),
 }
 
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
@@ -23,7 +27,10 @@ pub(crate) struct ReportSession {
     pub skipped: usize,
     pub partial: bool,
     pub rejected_rows: u64,
-    export: std::result::Result<ProjectData, String>,
+    data: ProjectData,
+    project_error: Option<String>,
+    #[cfg(any(windows, test))]
+    cleaning: Option<clean::Plan>,
 }
 
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
@@ -38,22 +45,59 @@ pub(crate) struct ProjectData {
 impl ReportSession {
     pub fn export_project(&mut self, dest: &Path, progress: &dyn Fn(Phase)) -> Result<PathBuf> {
         let result = powerbi::write_session(self.project_data()?, dest, progress);
-        if let Err(e) = &result {
-            if e.is::<powerbi::ModelLimit>() {
-                self.export = Err(e.to_string());
+        match &result {
+            Ok(_) => self.data.summaries.clear(),
+            Err(e) if e.is::<powerbi::ModelLimit>() => {
+                self.project_error = Some(e.to_string());
+                self.data.summaries.clear();
             }
+            Err(_) => {}
         }
         result
     }
 
     pub fn incompatibility(&self) -> Option<&str> {
-        self.export.as_ref().err().map(String::as_str)
+        self.project_error.as_deref()
     }
 
     pub fn project_data(&self) -> Result<&ProjectData> {
-        self.export
+        if let Some(reason) = self.incompatibility() {
+            anyhow::bail!("{reason}");
+        }
+        ensure!(
+            self.data.summaries.len() == self.data.groups.len(),
+            "Power BI project already created."
+        );
+        Ok(&self.data)
+    }
+
+    pub fn prepare_clean(&mut self, progress: &dyn Fn(Phase)) -> Result<clean::Summary> {
+        if let Some(plan) = &self.cleaning {
+            return Ok(plan.summary.clone());
+        }
+        let attempt = self.data.scratch.attempt();
+        let plan = clean::prepare(&self.data.groups, &attempt, progress)?;
+        Ok(self.cleaning.insert(plan).summary.clone())
+    }
+
+    pub fn save_clean(
+        &self,
+        format: clean_export::Format,
+        name: &str,
+        progress: &dyn Fn(Phase),
+    ) -> Result<PathBuf> {
+        let plan = self
+            .cleaning
             .as_ref()
-            .map_err(|reason| anyhow::anyhow!("{reason}"))
+            .context("Preview the cleaned data first.")?;
+        clean_export::save(
+            parent(&self.html),
+            name,
+            format,
+            &self.data.groups,
+            plan,
+            progress,
+        )
     }
 }
 
@@ -202,7 +246,6 @@ fn render(
                 Ok(()) => profiler.defer_powerbi(),
                 Err(e) => {
                     incompatibility = Some(e.to_string());
-                    retained.clear();
                     summaries.clear();
                 }
             }
@@ -226,17 +269,15 @@ fn render(
                 profiler.observe(r, &part.source)?;
                 if let Some(reason) = profiler.incompatibility.take() {
                     incompatibility = Some(reason);
-                    // Finished groups and earlier parts of this group now serve no export.
-                    retained.clear();
+                    // The cleaned download still needs every accepted row.
                     summaries.clear();
-                    g.parts.clear();
                 }
                 if let Some(w) = &mut csv {
                     write_csv(w, r)?;
                 }
                 Ok(())
             })?;
-            if retain && incompatibility.is_none() {
+            if retain {
                 // Only the column order is needed on the next replay.
                 let (map, _): (Vec<usize>, serde::de::IgnoredAny) =
                     serde_json::from_reader(BufReader::new(part.hints.open()?))?;
@@ -261,10 +302,12 @@ fn render(
             profile: file.path().into(),
         });
         profiles.push(file);
-        if retain && incompatibility.is_none() {
-            p.sample = Vec::new();
+        if retain {
             retained.push(g);
-            summaries.push(p);
+            if incompatibility.is_none() {
+                p.sample = Vec::new();
+                summaries.push(p);
+            }
         }
     }
     let partial = data.sources.partial;
@@ -314,15 +357,15 @@ fn render(
             skipped: data.sources.skipped,
             partial,
             rejected_rows: data.sources.rejected_rows,
-            export: match incompatibility {
-                Some(reason) => Err(reason),
-                None => Ok(ProjectData {
-                    sources: data.sources,
-                    groups: retained,
-                    summaries,
-                    scratch: s,
-                }),
+            data: ProjectData {
+                sources: data.sources,
+                groups: retained,
+                summaries,
+                scratch: s,
             },
+            project_error: incompatibility,
+            #[cfg(any(windows, test))]
+            cleaning: None,
         }),
     })
 }
@@ -330,6 +373,7 @@ fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clean_export::Format;
     use std::ffi::OsString;
 
     fn input_files(inputs: &[PathBuf], root: &Path) -> Result<Vec<Input>> {
@@ -391,9 +435,99 @@ mod tests {
                 }
             }
         }
-        let run_dir = report.project_data()?.scratch.path().to_owned();
+        let run_dir = report.data.scratch.path().to_owned();
+        assert!(report.data.summaries.is_empty());
+        assert_eq!(report.prepare_clean(&|_| {})?.cleaned, 3);
+        let csv = report.save_clean(Format::Csv, "sales-cleaned", &|_| {})?;
+        assert_eq!(csv::Reader::from_path(csv)?.records().count(), 3);
         drop(report);
         assert!(!run_dir.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn preview_retry_and_downloads_leave_dashboard_and_bi_rows_intact() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        let input = dir.join("source.csv");
+        let raw = concat!(
+            "ID,Note,Status\n",
+            "0001,\" a, \"\"duck\"\"\n🦆 \", NULL \n",
+            "0002,=1+1,NA\n",
+            "0001,\"a, \"\"duck\"\"\n🦆\",\n",
+            "null,NULL,null\n",
+            "broken,\"text\"x,bad\n"
+        );
+        fs::write(&input, raw)?;
+        let root = dir.join("sessions");
+        let limit = 1 << 20;
+        let scratch = Scratch::new(Some(&root), limit)?;
+        let mut report = create_with_scratch(
+            input_files(std::slice::from_ref(&input), &root)?,
+            dir.join("report.html"),
+            scratch,
+            &|_| {},
+        )?;
+        let html = fs::read(&report.html)?;
+        assert_eq!((report.rows, report.rejected_rows), (4, 1));
+        assert!(report.save_clean(Format::Csv, "early", &|_| {}).is_err());
+
+        // Leave no space for the duplicate index on the first attempt.
+        let scratch = &report.data.scratch;
+        let used = scratch.live_bytes();
+        let mut filler = scratch.create()?;
+        filler.write_all(&vec![0; (limit - used) as usize])?;
+        let failed = report.prepare_clean(&|_| {}).err().unwrap();
+        assert!(format!("{failed:#}").contains("scratch limit exceeded"));
+        drop(filler);
+        let preview = report.prepare_clean(&|_| {})?;
+        assert_eq!(
+            (preview.duplicates, preview.empty, preview.cleaned),
+            (1, 1, 2)
+        );
+        assert_eq!(
+            (preview.nulls, preview.trimmed, preview.ambiguous),
+            (4, 2, 1)
+        );
+        report.prepare_clean(&|_| panic!("must reuse cached preview"))?;
+
+        for name in ["", "../escape", "NUL", "trailing.", "source"] {
+            assert!(report.save_clean(Format::Csv, name, &|_| {}).is_err());
+        }
+        let collision = dir.join("taken.csv");
+        assert!(report
+            .save_clean(Format::Csv, "taken", &|_| {
+                fs::write(&collision, "already here").unwrap()
+            })
+            .is_err());
+        assert_eq!(fs::read_to_string(collision)?, "already here");
+        let csv = report.save_clean(Format::Csv, "cleaned", &|_| {})?;
+        assert_eq!(
+            fs::read_to_string(csv)?,
+            "ID,Note,Status\r\n0001,\"a, \"\"duck\"\"\n🦆\",\r\n0002,=1+1,NA\r\n"
+        );
+        let project = dir.join("ReportBI");
+        report.export_project(&project, &|_| {})?;
+        let snapshot = fs::read_dir(project.join("DataDuck/snapshots"))?
+            .next()
+            .unwrap()?
+            .path();
+        let fact = fs::read_dir(snapshot)?
+            .flatten()
+            .find(|f| f.file_name().to_string_lossy().starts_with("fact-"))
+            .unwrap()
+            .path();
+        let facts = csv::Reader::from_path(fact)?
+            .records()
+            .collect::<csv::Result<Vec<_>>>()?;
+        assert_eq!(facts.len(), 4);
+        assert_eq!(&facts[0][2], " NULL ");
+        assert_eq!(&facts[3][0], "null");
+        assert!(report
+            .save_clean(Format::Xlsx, "cleaned", &|_| {})?
+            .is_file());
+        assert_eq!(fs::read(&report.html)?, html);
+        assert_eq!(fs::read_to_string(input)?, raw);
         Ok(())
     }
 
@@ -461,7 +595,7 @@ mod tests {
     }
 
     #[test]
-    fn oversized_model_publishes_html_and_releases_session() -> Result<()> {
+    fn oversized_model_keeps_rows_for_cleaning() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let dir = temp.path();
         let input = dir.join("wide.csv");
@@ -477,7 +611,7 @@ mod tests {
         let root = dir.join("sessions");
         let scratch = Scratch::new(Some(&root), 1 << 28)?;
         let run = scratch.path().to_owned();
-        let report = create_with_scratch(
+        let mut report = create_with_scratch(
             input_files(&[input], &root)?,
             dir.join("wide.html"),
             scratch,
@@ -490,6 +624,10 @@ mod tests {
             .unwrap()
             .contains("16,000 columns and tables"));
         assert!(report.project_data().is_err());
+        assert_eq!(report.prepare_clean(&|_| {})?.cleaned, 1);
+        let csv = report.save_clean(Format::Csv, "wide-cleaned", &|_| {})?;
+        assert_eq!(csv::Reader::from_path(csv)?.headers()?.len(), 16_000);
+        drop(report);
         assert!(!run.exists());
         Ok(())
     }
@@ -529,15 +667,19 @@ mod tests {
             } else {
                 assert!(export.unwrap_err().is::<powerbi::ModelLimit>());
                 assert!(report.incompatibility().unwrap().contains("16,000"));
-                assert!(!facts.get() && !dest.exists() && !scratch.exists());
+                assert!(!facts.get() && !dest.exists() && scratch.exists());
             }
+            assert!(report.data.summaries.is_empty());
             assert!(report.html.is_file());
+            assert_eq!(report.prepare_clean(&|_| {})?.cleaned, 2);
+            drop(report);
+            assert!(!scratch.exists());
         }
         Ok(())
     }
 
     #[test]
-    fn cumulative_field_names_release_scratch_at_dashboard_creation() -> Result<()> {
+    fn cumulative_field_names_release_only_bi_summaries() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let dir = temp.path();
         let root = dir.join("sessions");
@@ -560,16 +702,19 @@ mod tests {
             &|_| {},
         )?;
         assert_eq!(report.rows, inputs.len() as u64);
-        assert!(report.html.is_file() && !run.exists());
+        assert!(report.html.is_file() && run.exists());
+        assert!(report.data.summaries.is_empty());
         assert!(report
             .incompatibility()
             .unwrap()
             .contains("field names exceed 16 MiB"));
+        drop(report);
+        assert!(!run.exists());
         Ok(())
     }
 
     #[test]
-    fn header_limit_controls_deferred_export_and_scratch_retention() -> Result<()> {
+    fn header_limit_only_disables_power_bi() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let dir = temp.path();
         let input = dir.join("source.csv");
@@ -587,7 +732,8 @@ mod tests {
             )?;
             assert!(report.html.is_file());
             assert_eq!((report.rows, report.skipped), (1, 0));
-            assert_eq!(run.exists(), compatible);
+            assert!(run.exists());
+            assert!(report.prepare_clean(&|_| {})?.xlsx_error.is_none());
             if compatible {
                 assert!(report.incompatibility().is_none());
                 report.export_project(&dir.join("ValidBI"), &|_| {})?;
@@ -601,7 +747,7 @@ mod tests {
     }
 
     #[test]
-    fn incompatible_text_releases_export_data_and_finishes_dashboard() -> Result<()> {
+    fn incompatible_text_keeps_all_tables_and_blocks_lossy_xlsx() -> Result<()> {
         let t = tempfile::tempdir()?;
         let first = t.path().join("first.csv");
         let src = t.path().join("text.csv");
@@ -609,46 +755,22 @@ mod tests {
         let marker = "retained-row-segment/".repeat(1000);
         fs::write(&first, format!("Product,Cost\n{marker},8\n"))?;
         fs::write(&src, format!("Text,Value\n{},1\n", "🦆".repeat(16_001)))?;
-        fs::write(&last, format!("Owner,Count\n{},2\n", "x".repeat(32_001)))?;
+        fs::write(&last, format!("Owner,Count\n{},2\n", "x".repeat(32_768)))?;
         let root = t.path().join("sessions");
         let scratch = Scratch::new(Some(&root), 1 << 24)?;
         let run = scratch.path().to_owned();
-        let original_parts = std::cell::RefCell::new(Vec::new());
+        let inputs = [first, src, last];
         let mut report = create_with_scratch(
-            input_files(&[first, src, last], &root)?,
+            input_files(&inputs, &root)?,
             t.path().join("text.html"),
             scratch,
-            &|phase| match phase {
-                Phase::Profiling(1, 3) => {
-                    for entry in fs::read_dir(&run).unwrap() {
-                        let entry = entry.unwrap();
-                        if !entry.file_name().to_string_lossy().starts_with(".tmp") {
-                            continue;
-                        }
-                        let path = entry.path();
-                        if fs::read(&path)
-                            .unwrap()
-                            .windows(marker.len())
-                            .any(|w| w == marker.as_bytes())
-                        {
-                            original_parts.borrow_mut().push(path);
-                        }
-                    }
-                    assert!(!original_parts.borrow().is_empty());
-                }
-                Phase::Profiling(2, 3) => {
-                    assert!(original_parts.borrow().iter().all(|p| p.exists()))
-                }
-                Phase::Profiling(3, 3) => {
-                    assert!(original_parts.borrow().iter().all(|p| !p.exists()))
-                }
-                _ => (),
-            },
+            &|_| {},
         )?;
         assert!(report.html.is_file());
         assert_eq!((report.rows, report.skipped), (3, 0));
-        assert!(!original_parts.borrow().is_empty());
-        assert!(!run.exists());
+        for input in inputs {
+            fs::rename(&input, input.with_extension("moved"))?;
+        }
         let reason = report.incompatibility().unwrap().to_owned();
         assert!(reason.contains("text.csv row 2") && reason.contains("Text"));
         let project = t.path().join("TextBI");
@@ -660,6 +782,25 @@ mod tests {
             reason
         );
         assert!(!project.exists());
+        let preview = report.prepare_clean(&|_| {})?;
+        assert_eq!(preview.tables, 3);
+        assert!(preview.xlsx_error.is_some());
+        assert!(report.save_clean(Format::Xlsx, "text", &|_| {}).is_err());
+        assert!(!t.path().join("text.xlsx").exists());
+        let folder = report.save_clean(Format::Csv, "text-cleaned", &|_| {})?;
+        for (i, expected) in [marker, "🦆".repeat(16_001), "x".repeat(32_768)]
+            .iter()
+            .enumerate()
+        {
+            let path = folder.join(format!("table-{:04}.csv", i + 1));
+            assert_eq!(
+                &csv::Reader::from_path(path)?.records().next().unwrap()?[0],
+                expected
+            );
+        }
+        assert!(folder.join(".dataduck-export").is_file());
+        drop(report);
+        assert!(!run.exists());
         Ok(())
     }
 
@@ -684,7 +825,7 @@ mod tests {
     // CANCELLED is process-wide, just as in a single running launcher. Run these
     // checks in a child so concurrent Rust tests cannot observe its cancellation.
     #[test]
-    fn cancellation_in_both_stages() -> Result<()> {
+    fn cancellation_in_all_stages() -> Result<()> {
         let output = std::process::Command::new(std::env::current_exe()?)
             .args([
                 "--exact",
@@ -701,7 +842,7 @@ mod tests {
         Ok(())
     }
     #[test]
-    #[ignore = "run in its own process by cancellation_in_both_stages"]
+    #[ignore = "run in its own process by cancellation_in_all_stages"]
     fn cancelled_jobs_leave_session_consistent() -> Result<()> {
         use std::sync::atomic::Ordering;
         let t = tempfile::tempdir()?;
@@ -711,7 +852,13 @@ mod tests {
         let files = input_files(&[src], &root)?;
         let html = t.path().join("cars.html");
         let stop = |p| {
-            if matches!(p, Phase::WritingHtml | Phase::WritingFacts(_, _)) {
+            if matches!(
+                p,
+                Phase::WritingHtml
+                    | Phase::WritingFacts(_, _)
+                    | Phase::Cleaning(_, _)
+                    | Phase::WritingClean(_, _)
+            ) {
                 resource::CANCELLED.store(true, Ordering::Relaxed);
             }
         };
@@ -721,6 +868,16 @@ mod tests {
         resource::CANCELLED.store(false, Ordering::Relaxed);
         let mut report = create(files, html.clone(), &root, &|_| {})?;
         let bytes = fs::read(&html)?;
+        assert!(report.prepare_clean(&stop).is_err());
+        assert!(report.cleaning.is_none());
+        resource::CANCELLED.store(false, Ordering::Relaxed);
+        report.prepare_clean(&|_| {})?;
+        for (kind, ext) in [(Format::Csv, "csv"), (Format::Xlsx, "xlsx")] {
+            assert!(report.save_clean(kind, "cancelled", &stop).is_err());
+            assert!(!t.path().join(format!("cancelled.{ext}")).exists());
+            resource::CANCELLED.store(false, Ordering::Relaxed);
+            assert!(report.save_clean(kind, "retry", &|_| {})?.is_file());
+        }
         let dest = t.path().join("CarsBI");
         assert!(report.export_project(&dest, &stop).is_err());
         assert!(!dest.exists());

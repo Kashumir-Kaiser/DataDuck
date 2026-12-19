@@ -24,7 +24,6 @@ struct Usage {
     live: u64,
     peak: u64,
     until_check: u64,
-    error: Option<String>,
 }
 struct Inner {
     owner: Option<File>,
@@ -42,7 +41,10 @@ impl Drop for Inner {
 }
 
 #[derive(Clone)]
-pub struct Scratch(Arc<Inner>);
+pub struct Scratch {
+    inner: Arc<Inner>,
+    error: Arc<Mutex<Option<String>>>,
+}
 impl Scratch {
     pub fn new(parent: Option<&Path>, limit: u64) -> Result<Self> {
         let parent = parent.map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
@@ -56,15 +58,27 @@ impl Scratch {
         }
         let owner = File::create(dir.path().join(".dataduck-run"))?;
         fs2::FileExt::try_lock_exclusive(&owner)?;
-        Ok(Self(Arc::new(Inner {
-            owner: Some(owner),
-            dir: dir.keep(),
-            usage: Mutex::new(Usage::default()),
-            limit,
-        })))
+        Ok(Self {
+            inner: Arc::new(Inner {
+                owner: Some(owner),
+                dir: dir.keep(),
+                usage: Mutex::new(Usage::default()),
+                limit,
+            }),
+            error: Default::default(),
+        })
+    }
+    // A failed optional export must not invalidate the dashboard or poison
+    // subsequent retries. All attempts still charge the same live byte limit.
+    #[cfg(any(windows, test))]
+    pub fn attempt(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            error: Default::default(),
+        }
     }
     pub fn path(&self) -> &Path {
-        &self.0.dir
+        &self.inner.dir
     }
     pub fn create(&self) -> io::Result<ScratchFile> {
         check_cancel()?;
@@ -77,19 +91,22 @@ impl Scratch {
         })
     }
     fn fail(&self, e: io::Error) -> io::Error {
-        self.0.usage.lock().unwrap().error =
-            Some(format!("scratch {}: {e}", self.path().display()));
+        *self.error.lock().unwrap() = Some(format!("scratch {}: {e}", self.path().display()));
         e
     }
     pub fn check(&self) -> Result<()> {
         check_cancel()?;
-        if let Some(e) = &self.0.usage.lock().unwrap().error {
+        if let Some(e) = &*self.error.lock().unwrap() {
             bail!("{e}");
         }
         Ok(())
     }
+    #[cfg(test)]
+    pub fn live_bytes(&self) -> u64 {
+        self.inner.usage.lock().unwrap().live
+    }
     pub fn peak(&self) -> u64 {
-        self.0.usage.lock().unwrap().peak
+        self.inner.usage.lock().unwrap().peak
     }
 }
 pub struct ScratchFile {
@@ -123,11 +140,11 @@ impl Write for ScratchFile {
             .checked_add(b.len() as u64)
             .ok_or_else(|| io::Error::other("file too large"))?;
         let extra = end.saturating_sub(self.len);
-        let mut u = self.scratch.0.usage.lock().unwrap();
+        let mut u = self.scratch.inner.usage.lock().unwrap();
         let total = u.live.saturating_add(extra);
-        if total > self.scratch.0.limit {
-            let msg=format!("scratch limit exceeded at {} (need at least {} live bytes, limit {}); increase --temp-limit-gib or change --temp-dir",self.scratch.path().display(),total,self.scratch.0.limit);
-            u.error = Some(msg.clone());
+        if total > self.scratch.inner.limit {
+            let msg=format!("scratch limit exceeded at {} (need at least {} live bytes, limit {}); increase --temp-limit-gib or change --temp-dir",self.scratch.path().display(),total,self.scratch.inner.limit);
+            *self.scratch.error.lock().unwrap() = Some(msg.clone());
             return Err(io::Error::other(msg));
         }
         if extra > 0 && extra >= u.until_check {
@@ -137,7 +154,7 @@ impl Write for ScratchFile {
                     "scratch volume {} needs 2 GiB free",
                     self.scratch.path().display()
                 );
-                u.error = Some(msg.clone());
+                *self.scratch.error.lock().unwrap() = Some(msg.clone());
                 return Err(io::Error::other(msg));
             }
             u.until_check = 4 << 20;
@@ -153,7 +170,7 @@ impl Write for ScratchFile {
                 Ok(n)
             }
             Err(e) => {
-                u.error = Some(format!(
+                *self.scratch.error.lock().unwrap() = Some(format!(
                     "scratch write at {}: {e}",
                     self.scratch.path().display()
                 ));
@@ -184,7 +201,7 @@ impl Seek for ScratchFile {
 }
 impl Drop for ScratchFile {
     fn drop(&mut self) {
-        self.scratch.0.usage.lock().unwrap().live -= self.len;
+        self.scratch.inner.usage.lock().unwrap().live -= self.len;
     }
 }
 
@@ -312,13 +329,31 @@ impl Parked {
 }
 impl Drop for Parked {
     fn drop(&mut self) {
-        self.scratch.0.usage.lock().unwrap().live -= self.len;
+        self.scratch.inner.usage.lock().unwrap().live -= self.len;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn failed_attempt_shares_quota_but_isolates_errors() -> Result<()> {
+        let scratch = Scratch::new(None, 10)?;
+        let mut session = scratch.create()?;
+        session.write_all(b"keep")?;
+        let attempt = scratch.attempt();
+        let mut sort = attempt.create()?;
+        sort.write_all(b"123456")?;
+        assert!(sort.write_all(b"7").is_err());
+        assert!(attempt.check().is_err());
+        scratch.check()?;
+        drop(sort);
+        let mut retry = scratch.attempt().create()?;
+        retry.write_all(b"123456")?;
+        assert_eq!(scratch.peak(), 10);
+        Ok(())
+    }
+
     #[test]
     fn quota_tracks_growth_and_releases_on_drop() {
         let s = Scratch::new(None, 6).unwrap();

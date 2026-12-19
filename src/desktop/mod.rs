@@ -23,8 +23,7 @@ enum Mode {
     Picking,
     BuildingHtml,
     Ready(Box<ReportSession>),
-    BuildingProject,
-    Complete,
+    Exporting,
 }
 #[derive(Clone, Serialize)]
 struct Published {
@@ -36,6 +35,10 @@ struct Published {
     unavailable: Option<String>,
     project_name: String,
     project: Option<PathBuf>,
+    clean_name: String,
+    cleaning: Option<crate::clean::Summary>,
+    #[serde(serialize_with = "serialize_saved")]
+    saved: Option<PathBuf>,
 }
 #[derive(Default)]
 struct Session {
@@ -63,6 +66,13 @@ struct Selection {
 
 fn serialize_folder<S: serde::Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
     serializer.serialize_str(&display_path(path))
+}
+
+fn serialize_saved<S: serde::Serializer>(
+    path: &Option<PathBuf>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    path.as_deref().map(display_path).serialize(serializer)
 }
 
 impl Selection {
@@ -152,7 +162,7 @@ async fn reset(app: AppHandle) -> Reply<Selection> {
     tauri::async_runtime::spawn_blocking(move || {
         let launcher = app.state::<Launcher>();
         let mut s = launcher.session.lock().unwrap();
-        if !matches!(s.mode, Mode::Selection | Mode::Ready(_) | Mode::Complete) {
+        if !matches!(s.mode, Mode::Selection | Mode::Ready(_)) {
             return Err("Finish the current operation first.".into());
         }
         let old = std::mem::take(&mut *s);
@@ -186,7 +196,7 @@ fn phase(launcher: State<Launcher>) -> Option<Phase> {
 #[tauri::command]
 fn cancel(launcher: State<Launcher>) {
     let s = launcher.session.lock().unwrap();
-    if matches!(s.mode, Mode::BuildingHtml | Mode::BuildingProject) {
+    if matches!(s.mode, Mode::BuildingHtml | Mode::Exporting) {
         resource::CANCELLED.store(true, Ordering::Relaxed);
     }
 }
@@ -229,6 +239,9 @@ async fn create(app: AppHandle, name: String) -> Reply<Published> {
         unavailable: report.incompatibility().map(error),
         project_name: naming::default_project(&report.html),
         project: None,
+        clean_name: naming::default_clean(&report.html),
+        cleaning: None,
+        saved: None,
     };
     s.html = Some(report.html.clone());
     s.result = Some(result.clone());
@@ -237,67 +250,102 @@ async fn create(app: AppHandle, name: String) -> Reply<Published> {
     s.mode = Mode::Ready(Box::new(report));
     Ok(result)
 }
-#[tauri::command]
-async fn project(app: AppHandle, name: String) -> Reply<Published> {
+// Each export gets exclusive access to the retained rows. Keep the launcher
+// lock free for progress, cancellation and window close while the worker runs.
+async fn run_export(
+    app: AppHandle,
+    task: impl FnOnce(&mut ReportSession, &mut Published, &dyn Fn(Phase)) -> Result<()> + Send + 'static,
+) -> Reply<Published> {
     let launcher = app.state::<Launcher>();
-    let (mut report, dest) = {
+    let (mut report, mut result) = {
         let mut s = launcher.session.lock().unwrap();
-        let Mode::Ready(report) = &s.mode else {
+        if !matches!(s.mode, Mode::Ready(_)) {
             return Err("Create a dashboard first.".into());
-        };
-        if let Some(reason) = report.incompatibility() {
-            return Err(error(reason));
         }
-        if !naming::valid_project_name(&name) {
-            return Err("Enter a valid Windows project folder name.".into());
-        }
-        let dest = crate::parent(&report.html).join(&name);
-        let Mode::Ready(report) = std::mem::replace(&mut s.mode, Mode::BuildingProject) else {
+        let Mode::Ready(report) = std::mem::replace(&mut s.mode, Mode::Exporting) else {
             unreachable!()
         };
         resource::CANCELLED.store(false, Ordering::Relaxed);
-        (report, dest)
+        (report, s.result.clone().unwrap())
     };
-    let worker_app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            naming::check_available(&dest)?;
-            report.export_project(&dest, &|p| progress(&worker_app, p))
+            task(&mut report, &mut result, &|p| progress(&app, p))
         }))
-        .map_err(|_| anyhow::anyhow!("Power BI export was interrupted."))
-        .and_then(|result| result);
-        let launcher = worker_app.state::<Launcher>();
+        .map_err(|_| anyhow::anyhow!("Export was interrupted."))
+        .and_then(|r| r);
+        let launcher = app.state::<Launcher>();
         let mut s = launcher.session.lock().unwrap();
         s.phase = None;
         if s.closing {
             drop(s);
             drop(report);
-            worker_app.exit(0);
+            app.exit(0);
             return Err("Closing DataDuck.".into());
         }
-        match outcome {
-            Ok(path) => {
-                s.mode = Mode::Complete;
-                let result = s.result.as_mut().unwrap();
-                result.project = Some(path);
-                result.project_name = name;
-                Ok(result.clone())
-            }
-            Err(_) if report.incompatibility().is_some() => {
-                s.mode = Mode::Complete;
-                let result = s.result.as_mut().unwrap();
-                result.unavailable = report.incompatibility().map(error);
-                Ok(result.clone())
-            }
-            Err(e) => {
-                s.mode = Mode::Ready(report);
-                Err(error(e))
-            }
-        }
+        s.mode = Mode::Ready(report);
+        outcome.map_err(error)?;
+        s.result = Some(result.clone());
+        Ok(result)
     })
     .await
     .map_err(error)?
 }
+
+#[tauri::command]
+async fn project(app: AppHandle, name: String) -> Reply<Published> {
+    run_export(app, move |report, result, progress| {
+        ensure!(
+            result.project.is_none(),
+            "Power BI project already created."
+        );
+        if let Some(reason) = report.incompatibility() {
+            anyhow::bail!("{reason}");
+        }
+        ensure!(
+            naming::valid_project_name(&name),
+            "Enter a valid Windows project folder name."
+        );
+        let dest = crate::parent(&report.html).join(&name);
+        naming::check_available(&dest)?;
+        match report.export_project(&dest, progress) {
+            Ok(path) => {
+                result.project = Some(path);
+                result.project_name = name;
+            }
+            Err(_) if report.incompatibility().is_some() => {
+                result.unavailable = report.incompatibility().map(error);
+            }
+            Err(e) => return Err(e),
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn clean(app: AppHandle) -> Reply<Published> {
+    run_export(app, |report, result, progress| {
+        result.cleaning = Some(report.prepare_clean(progress)?);
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn save_clean(
+    app: AppHandle,
+    format: crate::clean_export::Format,
+    name: String,
+) -> Reply<Published> {
+    run_export(app, move |report, result, progress| {
+        result.saved = Some(report.save_clean(format, &name, progress)?);
+        result.clean_name = name;
+        Ok(())
+    })
+    .await
+}
+
 #[tauri::command]
 async fn open(app: AppHandle, target: String) -> Reply<()> {
     let path = {
@@ -308,16 +356,23 @@ async fn open(app: AppHandle, target: String) -> Reply<()> {
             "dashboard" => s.html.as_deref(),
             "project" => project,
             "folder" => project.and_then(Path::parent),
+            "cleanFolder" => s.result.as_ref().and_then(|r| r.saved.as_deref()),
             _ => None,
         }
         .context("Publish the file first.")
         .map_err(error)?
         .to_owned()
     };
-    tauri::async_runtime::spawn_blocking(move || native::open_external(&path))
-        .await
-        .map_err(error)?
-        .map_err(error)
+    tauri::async_runtime::spawn_blocking(move || {
+        if target == "cleanFolder" && !path.metadata()?.is_dir() {
+            native::open_external(crate::parent(&path))
+        } else {
+            native::open_external(&path)
+        }
+    })
+    .await
+    .map_err(error)?
+    .map_err(error)
 }
 
 pub fn launch() -> Result<()> {
@@ -361,13 +416,13 @@ fn run() -> Result<()> {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            choose, reset, validate, phase, cancel, create, project, open
+            choose, reset, validate, phase, cancel, create, project, clean, save_clean, open
         ])
         .on_window_event(|w, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let launcher = w.state::<Launcher>();
                 let mut s = launcher.session.lock().unwrap();
-                if matches!(s.mode, Mode::BuildingHtml | Mode::BuildingProject) {
+                if matches!(s.mode, Mode::BuildingHtml | Mode::Exporting) {
                     s.closing = true;
                     resource::CANCELLED.store(true, Ordering::Relaxed);
                     api.prevent_close();

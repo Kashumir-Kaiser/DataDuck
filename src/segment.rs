@@ -3,7 +3,26 @@ use crate::model::*;
 use anyhow::{bail, ensure, Result};
 use std::io::{BufRead, Read, Write};
 
-pub const MAGIC: &[u8] = b"DDROW\x01";
+pub const MAGIC: &[u8] = b"DDROW\x02";
+
+// Missing reasons are metadata. Repeating their names for each blank cell
+// inflated scratch usage and could push an otherwise valid row past MAX_ROW.
+// Codes start at 1. Code 0 preserves unrecognized reasons as ordinary strings.
+const MISSING_REASONS: &[&str] = &[
+    "empty_cell",
+    "whitespace_cell",
+    "null_token",
+    "conversion_failed",
+    "uncached_formula",
+    "invalid_string",
+    "invalid_shared_string",
+    "invalid_date",
+    "excel_error",
+    "invalid_boolean",
+    "invalid_number",
+    "unknown_cell_type",
+];
+
 #[inline]
 fn put(mut n: u64, w: &mut impl Write) -> std::io::Result<()> {
     let mut out = [0u8; 10];
@@ -38,6 +57,13 @@ pub fn append(w: &mut impl Write, r: &Row) -> Result<()> {
     put(r.cells.len() as u64, w)?;
     for c in &r.cells {
         put(((c.col as u64) << 3) | c.kind as u64, w)?;
+        if c.kind == Kind::Missing {
+            if let Some(code) = MISSING_REASONS.iter().position(|&reason| reason == c.value) {
+                put(code as u64 + 1, w)?;
+                continue;
+            }
+            put(0, w)?;
+        }
         put(c.value.len() as u64, w)?;
         w.write_all(c.value.as_bytes())?;
     }
@@ -70,13 +96,9 @@ pub fn replay(r: &mut impl BufRead, mut visit: impl FnMut(&mut Row) -> Result<()
         let mut size = 0;
         for cell in &mut row.cells {
             let tag = get(r)?;
-            let col = (tag >> 3) as usize;
-            let len = usize::try_from(get(r)?)?;
-            ensure!(
-                col < width && len <= MAX_CELL && len <= MAX_ROW - size,
-                "invalid segment cell"
-            );
-            let kind = match tag & 7 {
+            cell.col = usize::try_from(tag >> 3)?;
+            ensure!(cell.col < width, "invalid segment column");
+            cell.kind = match tag & 7 {
                 0 => Kind::Auto,
                 1 => Kind::Text,
                 2 => Kind::Number,
@@ -85,9 +107,21 @@ pub fn replay(r: &mut impl BufRead, mut visit: impl FnMut(&mut Row) -> Result<()
                 5 => Kind::Missing,
                 _ => bail!("invalid segment kind"),
             };
+            if cell.kind == Kind::Missing {
+                let code = usize::try_from(get(r)?)?;
+                if code != 0 {
+                    ensure!(code <= MISSING_REASONS.len(), "invalid missing reason");
+                    MISSING_REASONS[code - 1].clone_into(&mut cell.value);
+                    capacity += cell.value.capacity();
+                    continue;
+                }
+            }
+            let len = usize::try_from(get(r)?)?;
+            ensure!(
+                len <= MAX_CELL && len <= MAX_ROW - size,
+                "invalid segment cell"
+            );
             size += len;
-            cell.col = col;
-            cell.kind = kind;
             let available = r.fill_buf()?;
             if available.len() >= len {
                 std::str::from_utf8(&available[..len])?.clone_into(&mut cell.value);
@@ -113,4 +147,93 @@ pub fn replay(r: &mut impl BufRead, mut visit: impl FnMut(&mut Row) -> Result<()
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::{detect, SourceRule};
+    use std::io::Seek;
+
+    #[test]
+    fn missing_reasons_round_trip_and_bad_codes_fail() -> Result<()> {
+        let mut row = Row {
+            width: MISSING_REASONS.len() + 1,
+            cells: MISSING_REASONS
+                .iter()
+                .enumerate()
+                .map(|(col, reason)| Cell {
+                    col,
+                    kind: Kind::Missing,
+                    value: (*reason).into(),
+                })
+                .collect(),
+            ..Row::default()
+        };
+        let mut data = MAGIC.to_vec();
+        append(&mut data, &row)?;
+        // Every known reason fits in one byte alongside a one-byte column tag.
+        assert_eq!(data.len(), MAGIC.len() + 5 + 2 * MISSING_REASONS.len());
+        let last_code = data.len() - 1;
+        row.cells[0].value = "future_reason".into();
+        append(&mut data, &row)?;
+        let mut seen = 0;
+        replay(&mut data.as_slice(), |r| {
+            if seen == 0 {
+                for (cell, &reason) in r.cells.iter().zip(MISSING_REASONS) {
+                    assert_eq!(cell.kind, Kind::Missing);
+                    assert_eq!(cell.value, reason);
+                }
+            } else {
+                assert_eq!(r.cells[0].value, "future_reason");
+            }
+            seen += 1;
+            Ok(())
+        })?;
+        assert_eq!(seen, 2);
+        data[last_code] = 127;
+        assert!(replay(&mut data.as_slice(), |_| unreachable!()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn missing_metadata_does_not_reject_a_valid_near_limit_csv_row() -> Result<()> {
+        let mut input = tempfile::tempfile()?;
+        let field = vec![b'x'; MAX_CELL - 2];
+        for _ in 0..16 {
+            input.write_all(&field)?;
+            input.write_all(b",")?;
+        }
+        input.write_all(&[b','; 15])?;
+        assert_eq!(input.stream_position()?, (MAX_ROW - 1) as u64);
+        input.rewind()?;
+        let mut rule = SourceRule::default();
+        rule.headerless = true;
+        let mut data = MAGIC.to_vec();
+        crate::delimited::read(input, b',', None, |event| {
+            let Event::Row(row) = event else {
+                panic!("legal CSV record rejected");
+            };
+            let layout = detect(std::slice::from_ref(&row), &rule)?;
+            let clean = layout.clean(row, &rule, &mut |_| unreachable!())?.unwrap();
+            append(&mut data, &clean)?;
+            Ok(true)
+        })?;
+        let mut seen = 0;
+        replay(&mut data.as_slice(), |row| {
+            assert_eq!(row.width, 32);
+            assert_eq!(row.cells.len(), 32);
+            for c in &row.cells[..16] {
+                assert_eq!(c.value.as_bytes(), field);
+            }
+            for c in &row.cells[16..] {
+                assert_eq!(c.kind, Kind::Missing);
+                assert_eq!(c.value, "empty_cell");
+            }
+            seen += 1;
+            Ok(())
+        })?;
+        assert_eq!(seen, 1);
+        Ok(())
+    }
 }

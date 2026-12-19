@@ -28,7 +28,7 @@ import time
 from zipfile import ZIP_DEFLATED, ZipFile
 
 
-CASES = ("csv", "many", "xlsx", "expansion", "sparse", "unique", "repeated")
+CASES = ("csv", "many", "xlsx", "expansion", "sparse", "unique", "repeated", "missing")
 GB = 1_000_000_000
 MIB = 1 << 20
 FULL_BYTES = 1_100_000_000
@@ -39,6 +39,16 @@ DOC_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 
 
 def generate_csv(folder, case, target, small):
+    if case == "missing":
+        # Fourteen explicit blanks per row isolate missing-value storage costs.
+        header = b"Region,Value," + b",".join(f"Column{i}".encode() for i in range(14)) + b"\n"
+        block = b"".join(f"North,{i}".encode() + b"," * 14 + b"\n" for i in range(1000))
+        blocks = math.ceil((target - len(header)) / len(block))
+        with (folder / "missing.csv").open("wb", buffering=MIB) as stream:
+            stream.write(header)
+            for _ in range(blocks):
+                stream.write(block)
+        return 1000 * blocks
     count = (8 if small else 128) if case == "many" else 1
     rows = 0
     for part in range(count):
@@ -267,6 +277,12 @@ def verify_report(html, case, expected):
             assert int(columns['ID']['distinct']) == distinct, 'ID distinct count differs'
             missing = 0 if case == 'repeated' else (expected + 1) // 4
             assert int(columns['Region']['missing']) == missing, 'Region null count differs'
+        elif case == 'missing':
+            assert int(columns['Value']['distinct']) == 1000, 'value distinct count differs'
+            for i in range(14):
+                col = columns[f'Column{i}']
+                assert int(col['missing']) == expected, 'missing count differs'
+                assert int(col['missing_reasons']['empty_cell']) == expected, 'missing reason differs'
         elif case in ('xlsx', 'expansion'):
             assert int(columns['Label']['distinct']) == (expected if case == 'xlsx' else 1), 'label distinct count differs'
         else:

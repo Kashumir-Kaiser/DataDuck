@@ -6,7 +6,7 @@
 
 #[cfg(test)]
 thread_local! { pub(crate) static PROFILE_SORTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
-use crate::model::MAX_CELL;
+use crate::model::{MAX_CELL, MAX_COLS, MAX_ROW};
 use crate::resource::{check_cancel, Scratch, ScratchFile};
 use anyhow::{ensure, Context, Result};
 use std::cmp::{Ordering, Reverse};
@@ -18,6 +18,8 @@ use std::mem;
 const ARENA_BYTES: usize = 32 * 1024 * 1024;
 const INDEX_BYTES: usize = 16 * 1024 * 1024;
 const FAN_IN: usize = 16;
+// Sparse cleaned rows include a column and length per cell, plus an ordinal.
+const ROW_KEY_BYTES: usize = MAX_ROW + MAX_COLS * 8 + 16;
 const IO_BUFFER_BYTES: usize = 128 * 1024;
 const HEADER_BYTES: usize = 16;
 // Up to 65 KiB of indices into the current run. Separate columns' slots so
@@ -115,7 +117,7 @@ impl PartialEq for Head {
 }
 impl Eq for Head {}
 
-fn read_record(reader: &mut impl BufRead, head: &mut Head) -> Result<bool> {
+fn read_record(reader: &mut impl BufRead, head: &mut Head, key_limit: usize) -> Result<bool> {
     if reader.fill_buf()?.is_empty() {
         return Ok(false);
     }
@@ -127,10 +129,10 @@ fn read_record(reader: &mut impl BufRead, head: &mut Head) -> Result<bool> {
     let key_len = u32::from_le_bytes(header[4..8].try_into()?) as usize;
     head.count = u64::from_le_bytes(header[8..].try_into()?);
     ensure!(
-        key_len <= MAX_CELL && head.count > 0,
+        key_len <= key_limit && head.count > 0,
         "invalid frequency run record"
     );
-    reserve_bounded(&mut head.key, key_len, MAX_CELL)?;
+    reserve_bounded(&mut head.key, key_len, key_limit)?;
     head.key.resize(key_len, 0);
     reader
         .read_exact(&mut head.key)
@@ -138,7 +140,7 @@ fn read_record(reader: &mut impl BufRead, head: &mut Head) -> Result<bool> {
     Ok(true)
 }
 
-fn merge<F>(runs: &[ScratchFile], mut visit: F) -> Result<()>
+fn merge<F>(runs: &[ScratchFile], key_limit: usize, mut visit: F) -> Result<()>
 where
     F: FnMut(u32, &[u8], u64) -> Result<()>,
 {
@@ -154,7 +156,7 @@ where
             key: Vec::new(),
             count: 0,
         };
-        if read_record(&mut reader, &mut head)? {
+        if read_record(&mut reader, &mut head, key_limit)? {
             heap.push(Reverse(head));
         }
         readers.push(reader);
@@ -181,7 +183,7 @@ where
                 .checked_add(head.count)
                 .context("frequency count overflow")?;
         }
-        if read_record(&mut readers[head.source], &mut head)? {
+        if read_record(&mut readers[head.source], &mut head, key_limit)? {
             heap.push(Reverse(head));
         }
     }
@@ -204,9 +206,9 @@ fn write_run(
     Ok(run)
 }
 
-fn compact(scratch: &Scratch, runs: &[ScratchFile]) -> Result<ScratchFile> {
+fn compact(scratch: &Scratch, runs: &[ScratchFile], key_limit: usize) -> Result<ScratchFile> {
     write_run(scratch, |writer| {
-        merge(runs, |group, key, weight| {
+        merge(runs, key_limit, |group, key, weight| {
             write_record(&mut *writer, group, key, weight)
         })
     })
@@ -238,6 +240,7 @@ pub(crate) struct Sorter {
     arena_limit: usize,
     entry_limit: usize,
     fan_in: usize,
+    row_keys: bool,
 }
 
 impl Sorter {
@@ -253,7 +256,27 @@ impl Sorter {
             arena_limit: ARENA_BYTES,
             entry_limit: INDEX_BYTES / mem::size_of::<Entry>(),
             fan_in: FAN_IN,
+            row_keys: false,
         })
+    }
+
+    /// Clean exports sort complete rows. Limit simultaneous large merge keys
+    /// to four input heads and one pending key, independent of row count.
+    #[cfg(any(windows, test))]
+    pub(crate) fn for_rows(scratch: &Scratch) -> Result<Self> {
+        Ok(Self {
+            fan_in: 4,
+            row_keys: true,
+            ..Self::new(scratch)?
+        })
+    }
+
+    fn key_limit(&self) -> usize {
+        if self.row_keys {
+            ROW_KEY_BYTES
+        } else {
+            MAX_CELL
+        }
     }
 
     fn increment(&mut self, index: u32, group: u32, key: &[u8]) -> bool {
@@ -268,20 +291,26 @@ impl Sorter {
 
     pub(crate) fn push(&mut self, group: u32, key: &[u8]) -> Result<()> {
         ensure!(
-            key.len() <= MAX_CELL && key.len() <= self.arena_limit,
-            "frequency key exceeds the supported cell size"
+            key.len() <= self.key_limit() && key.len() <= self.arena_limit,
+            "sort key exceeds the supported size"
         );
         let column = group as usize % CACHE_GROUPS;
-        if self.increment(self.last[column], group, key) {
-            return Ok(());
-        }
-        let slot = column * CACHE_KEYS + (self.hash.hash_one(key) as usize % CACHE_KEYS);
-        if let Some(&index) = self.recent.get(slot) {
-            if self.increment(index, group, key) {
-                self.last[column] = index;
+        // The ordinal makes row keys unique, so hashing them cannot find a hit.
+        let slot = if self.row_keys {
+            None
+        } else {
+            if self.increment(self.last[column], group, key) {
                 return Ok(());
             }
-        }
+            let slot = column * CACHE_KEYS + (self.hash.hash_one(key) as usize % CACHE_KEYS);
+            if let Some(&index) = self.recent.get(slot) {
+                if self.increment(index, group, key) {
+                    self.last[column] = index;
+                    return Ok(());
+                }
+            }
+            Some(slot)
+        };
         if key.len() > self.arena_limit - self.arena.len() || self.entries.len() == self.entry_limit
         {
             self.flush_entries()?;
@@ -291,11 +320,13 @@ impl Sorter {
         let entry_count = self.entries.len() + 1;
         reserve_bounded(&mut self.entries, entry_count, self.entry_limit)?;
         self.arena.extend_from_slice(key);
-        if slot >= self.recent.len() {
-            self.recent.resize(slot + 1, u32::MAX);
+        if let Some(slot) = slot {
+            if slot >= self.recent.len() {
+                self.recent.resize(slot + 1, u32::MAX);
+            }
+            self.last[column] = self.entries.len() as u32;
+            self.recent[slot] = self.last[column];
         }
-        self.last[column] = self.entries.len() as u32;
-        self.recent[slot] = self.last[column];
         self.entries.push(Entry {
             group,
             start: start as u32,
@@ -305,12 +336,10 @@ impl Sorter {
         Ok(())
     }
 
-    fn flush_entries(&mut self) -> Result<()> {
-        if self.entries.is_empty() {
-            return Ok(());
-        }
+    fn spill_run(&mut self) -> Result<ScratchFile> {
+        debug_assert!(!self.entries.is_empty());
         sort_entries(&self.arena, &mut self.entries);
-        let mut run = write_run(&self.scratch, |writer| {
+        let run = write_run(&self.scratch, |writer| {
             emit_entries(&self.arena, &self.entries, |group, key, count| {
                 write_record(&mut *writer, group, key, count)
             })
@@ -319,6 +348,11 @@ impl Sorter {
         self.entries.clear();
         self.recent.clear();
         self.last.fill(u32::MAX);
+        Ok(run)
+    }
+
+    fn flush_entries(&mut self) -> Result<()> {
+        let mut run = self.spill_run()?;
         let mut level = 0;
         loop {
             if self.tiers.len() == level {
@@ -328,33 +362,35 @@ impl Sorter {
             if self.tiers[level].len() < self.fan_in {
                 return Ok(());
             }
-            run = compact(&self.scratch, &self.tiers[level])?;
+            run = compact(&self.scratch, &self.tiers[level], self.key_limit())?;
             self.tiers[level].clear();
             level += 1;
         }
     }
 
     pub(crate) fn finish(mut self, visit: impl FnMut(u32, &[u8], u64) -> Result<()>) -> Result<()> {
-        #[cfg(test)]
-        PROFILE_SORTS.set(PROFILE_SORTS.get() + 1);
         check_cancel()?;
         // Small input can be handled without creating any frequency scratch files.
         if self.tiers.is_empty() {
             sort_entries(&self.arena, &mut self.entries);
             return emit_entries(&self.arena, &self.entries, visit);
         }
-        self.flush_entries()?;
+        // The last batch goes directly to the final merge. Filling a tier
+        // here would rewrite an entire run set just to read it back once.
+        let last = self.spill_run()?;
+        let key_limit = self.key_limit();
         drop(self.arena);
         drop(self.entries);
         let mut runs: VecDeque<_> = self.tiers.into_iter().flatten().collect();
+        runs.push_front(last);
         while runs.len() > self.fan_in {
             // Compact the shorter runs first and minimize the number rewritten
             // when only a few excess runs remain.
             let arity = 2 + (runs.len() - 2) % (self.fan_in - 1);
             let inputs: Vec<_> = runs.drain(..arity).collect();
-            runs.push_back(compact(&self.scratch, &inputs)?);
+            runs.push_back(compact(&self.scratch, &inputs, key_limit)?);
         }
-        merge(runs.make_contiguous(), visit)
+        merge(runs.make_contiguous(), key_limit, visit)
     }
 }
 
@@ -389,6 +425,63 @@ mod tests {
             Ok(())
         })?;
         assert_eq!(got, oracle.into_iter().collect::<Vec<_>>());
+        Ok(())
+    }
+
+    #[test]
+    fn final_merge_uses_no_intermediate_copy_at_fan_in() -> Result<()> {
+        for count in [FAN_IN - 1, FAN_IN, FAN_IN + 1] {
+            let run_bytes = (HEADER_BYTES + 1) as u64;
+            let budget = if count <= FAN_IN { count } else { 2 * FAN_IN };
+            let scratch = Scratch::new(None, budget as u64 * run_bytes)?;
+            let mut sorter = Sorter::new(&scratch)?;
+            sorter.entry_limit = 1;
+            for i in (0..count).rev() {
+                sorter.push(0, &[i as u8])?;
+            }
+            let mut next = 0;
+            sorter.finish(|group, key, weight| {
+                assert_eq!((group, key, weight), (0, [next as u8].as_slice(), 1));
+                next += 1;
+                Ok(())
+            })?;
+            assert_eq!(next, count);
+            if count <= FAN_IN {
+                assert_eq!(scratch.peak(), count as u64 * run_bytes);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn row_keys_support_wide_binary_records_across_merge_tiers() -> Result<()> {
+        let scratch = Scratch::new(None, 64 << 20)?;
+        let mut sorter = Sorter::for_rows(&scratch)?;
+        assert_eq!(sorter.fan_in, 4);
+        sorter.entry_limit = 1;
+        let mut key = vec![0; ROW_KEY_BYTES + 1];
+        assert!(sorter.push(0, &key).is_err());
+        assert!(Sorter::new(&scratch)?
+            .push(0, &key[..MAX_CELL + 1])
+            .is_err());
+        key.pop();
+        key[0] = 1;
+        sorter.push(0, &key)?;
+        for i in [4u8, 0, 3, 2] {
+            sorter.push(0, &[i])?;
+        }
+        let mut next = 0;
+        sorter.finish(|group, bytes, count| {
+            assert_eq!((group, bytes[0], count), (0, next, 1));
+            if next == 1 {
+                assert_eq!(bytes, key);
+            } else {
+                assert_eq!(bytes.len(), 1);
+            }
+            next += 1;
+            Ok(())
+        })?;
+        assert_eq!(next, 5);
         Ok(())
     }
 
@@ -442,6 +535,6 @@ mod tests {
             source: 0,
             count: 0,
         };
-        assert!(read_record(&mut Cursor::new(input), &mut head).is_err());
+        assert!(read_record(&mut Cursor::new(input), &mut head, MAX_CELL).is_err());
     }
 }

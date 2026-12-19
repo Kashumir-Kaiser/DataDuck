@@ -4,9 +4,24 @@ Turn local Excel workbooks and delimited files into a single interactive HTML da
 
 ## Run on Windows
 
-Download the [Windows x64 desktop executable](https://github.com/Kashumir-Kaiser/DataDuck/releases/download/desktop-rc.2/dataduck.exe) and double-click it to open the launcher. Choose one or more XLSX, CSV, or TSV files, set the dashboard name and folder, then select **Create dashboard**. **Open dashboard** opens the published HTML in your default browser. The launcher uses the installed [Evergreen WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/).
+Download [DataDuck v0.3.0 for Windows x64](https://github.com/Kashumir-Kaiser/DataDuck/releases/download/v0.3.0/dataduck.exe) and double-click `dataduck.exe` to open the launcher. The [SHA-256 checksum](https://github.com/Kashumir-Kaiser/DataDuck/releases/download/v0.3.0/dataduck.exe.sha256) is available separately. Choose one or more XLSX, CSV, or TSV files, set the dashboard name and folder, then select **Create dashboard**. **Open dashboard** opens the published HTML in your default browser. The launcher uses the installed [Evergreen WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/).
 
-**Create Power BI project** uses the cleaned data from that dashboard, including when the input has since been moved. A dashboard named `Prices.html` defaults to `PricesBI/PricesBI.pbip`. Successful export, **New report**, and closing DataDuck release the session scratch. If a cell exceeds Power BI’s text limit, DataDuck finishes the HTML, shows the source, row, and field, and releases the temporary export data. A project-folder collision leaves the cleaned data available to retry.
+After **Create dashboard**, use **Clean data** to save a cleaned copy or **Create Power BI project** to build an editable report. You can do both in either order, even if the original files have moved. A dashboard named `Prices.html` defaults to `PricesBI/PricesBI.pbip` for Power BI. If a cell exceeds Power BI’s text limit, DataDuck finishes the HTML, identifies the source, row and field, and keeps cleaned downloads available.
+
+DataDuck keeps temporary rows on this computer until you choose **New report** or close the launcher. Both actions release the temporary data and leave your saved files intact.
+
+### Save a cleaned copy
+
+Choose **Clean data** beside the Power BI button. The preview shows how many accepted rows will remain, counts changes, and flags ambiguous values for review. Rejected rows and skipped sources appear separately for partial reports. The original files, dashboard and Power BI project stay unchanged.
+
+- DataDuck trims surrounding whitespace and clears whole-cell `NULL` in any letter case. Missing cells, Excel errors and formulas without cached values become blanks. Literal text such as `NA`, `N/A` and `#N/A` is preserved. Cell counts cover the accepted input before deduplication.
+- Rows that become entirely blank are removed. Partially populated rows stay. For each table the first row with a given set of cleaned values wins, even across files or sheets with reordered columns. Case, internal spaces and leading zeros still distinguish values. Check the duplicate count if identical records represent separate transactions.
+- **Download Excel (.xlsx)** saves `Prices-cleaned.xlsx` with one worksheet per table. Import the file into Google Sheets or open it in Excel. Headers, formula-like text, padded IDs and numbers beyond Excel's precision are stored as text. DataDuck offers CSV if the data exceeds [Excel worksheet limits](https://support.microsoft.com/en-us/excel/excel-specifications-and-limits) or the [Google Sheets import limits](https://support.google.com/drive/answer/37603?hl=en) of 20 million cells or 100 MB.
+- **Download CSV** saves UTF-8 data without a BOM. A single table produces `Prices-cleaned.csv`. Multiple tables produce a `Prices-cleaned` folder with `table-0001.csv`, `table-0002.csv` and so on. CSV preserves formula-like text for scripts. Use XLSX when opening untrusted data in a spreadsheet because spreadsheet programs may execute CSV formulas.
+
+Enter a base name without an extension. Downloads are saved beside the dashboard and never overwrite an existing file or folder. **Show cleaned file in folder** opens the destination. Use **Back to report** to return to Power BI. Cleanup runs locally and uses disk-backed sorting only when requested.
+
+### Run from a terminal
 
 Run `.\dataduck.exe prompt` for the terminal in the executable’s folder. The prompt displays `.\DataDuck `. Type a command and its arguments, quoting paths that contain spaces.
 
@@ -28,7 +43,7 @@ You can also run the executable directly from a terminal. Commands with argument
 
 Open the resulting HTML in a browser. The table and column selectors show statistics over all accepted rows. Hover or drag across a chart to examine its buckets. The preview searches up to 100 sampled rows per table. Each sampled record includes a source and row number.
 
-For optional exports, choose fresh destinations. Each logical table gets a CSV named in the report. The NDJSON log contains source coordinates, actions, and bounded excerpts. Source data can appear in the dashboard sample, top values, and diagnostics.
+For optional CLI exports, choose fresh destinations. Each logical table gets a CSV named in the report. `--clean-dir` exports the report's accepted rows using the configured source rules. It preserves duplicates and literal `NULL` by default. The NDJSON log contains source coordinates, actions, and bounded excerpts. Source data can appear in the dashboard sample, top values, and diagnostics.
 
 ```powershell
 .\dataduck.exe build .\downloads --config .\recipe.toml -o .\report.html --clean-dir .\cleaned --issues .\issues.ndjson
@@ -171,7 +186,9 @@ python -m pip install pywinauto==0.6.9 psutil==7.1.3
 python scripts/windows-desktop/launcher.py --benchmark --exe .\dataduck.exe --baseline .\v0.2.0\dataduck.exe --output launcher-windows.json
 ```
 
-The benchmark driver generates inputs, measures the release process, and validates report counts against the generated data. Remove `--small` for the full matrix. It covers one large CSV, many files, a large XLSX shared-string table, high compression, wide sparse sheets, and high and low cardinality. The Windows and Linux CI workflow builds the executable and runs the smoke matrix. A manual workflow input runs the full Windows matrix.
+The benchmark driver generates inputs, measures the release process, and validates report counts against the generated data. Remove `--small` for the full matrix. It covers one large CSV, many files, a large XLSX shared-string table, high compression, wide sparse sheets, missing fields, and high and low cardinality. The Windows and Linux CI workflow builds the executable and runs the smoke matrix.
+
+Use `--case missing --bytes 11945129` to generate 500,000 records with 14 empty fields each. On Linux, compact missing-value codes reduced peak scratch from 94,413,870 bytes at `0e4494a` to 24,413,870 bytes. The generated HTML was byte-for-byte identical across three runs of each release build.
 
 Two Linux release runs illustrate the resource tradeoff. A 1.10 GB CSV with one million records used about 40 MiB peak resident memory and 1.15 GB scratch. A 1.098 GB XLSX with 258,672 distinct long labels used about 39 MiB peak resident memory and 3.04 GB scratch. The Windows desktop release candidate `desktop-rc.2` was benchmarked against the published v0.2.0 CLI on a Windows 11 Pro Hyper-V guest with 4 GiB fixed memory and two virtual CPUs. The table gives three-run medians. Startup ends when the file-picker button is available. The GUI timer starts when the enabled button is invoked. The CLI timer starts at process launch. Both end when a Windows directory-change notification reveals the published output.
 

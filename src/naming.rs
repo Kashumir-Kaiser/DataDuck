@@ -86,6 +86,15 @@ pub fn default_project(html: &Path) -> String {
 }
 
 #[cfg(any(windows, test))]
+pub fn default_clean(html: &Path) -> String {
+    let stem = html.file_stem().unwrap_or_default().to_string_lossy();
+    format!(
+        "{}-cleaned",
+        prefix_utf16(&stem, 255 - "-cleaned.xlsx".len())
+    )
+}
+
+#[cfg(any(windows, test))]
 pub fn check_available(dest: &Path) -> Result<()> {
     match std::fs::symlink_metadata(dest) {
         Ok(_) => anyhow::bail!("This name already exists. Choose another name."),
@@ -129,6 +138,12 @@ mod tests {
     }
     #[test]
     fn generated_project_name_fits_longest_component() {
+        assert_eq!(
+            default_clean(Path::new("Sales.v2.html")),
+            "Sales.v2-cleaned"
+        );
+        let name = default_clean(Path::new(&format!("{}.html", "🦆".repeat(125))));
+        assert!(valid_component(&name, ".xlsx".len()));
         for (stem, expected) in [
             ("Prices.v2".to_string(), "Prices.v2BI".to_string()),
             ("a".repeat(240), format!("{}BI", "a".repeat(239))),

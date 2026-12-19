@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 from urllib.parse import unquote, urlparse
+from zipfile import ZipFile
 
 import psutil
 import win32com.client
@@ -121,11 +122,18 @@ def main():
             app.click('Create Power BI project')
             app.button('Open project').wait('visible enabled',timeout=20)
             assert (root/'secondBI/secondBI.pbip').is_file()
-            assert set(job.scratch.glob('dataduck-*'))==before
+            assert set(job.scratch.glob('dataduck-*'))-before
             app.click('Show in folder')
             explorer_pid=wait_for(lambda:explorer_for(root/'secondBI'))
             check_external(explorer_pid,job)
-            print('Repeated HTML, both scratch cleanup paths and external Explorer passed',flush=True)
+            app.window.maximize()
+            app.click('Clean data')
+            workbook = root/'second-cleaned.xlsx'
+            app.publish('Download Excel', root, workbook, 20)
+            with ZipFile(workbook) as archive:
+                assert archive.testzip() is None and 'xl/workbook.xml' in archive.namelist()
+            app.click('Show cleaned file in folder')
+            check_external(wait_for(lambda: explorer_for(root)), job)
             print(json.dumps(job.finish()),flush=True)
         except BaseException:
             for w in Desktop(backend='win32').windows():
@@ -134,6 +142,9 @@ def main():
             raise
         finally:
             app.close(strict=sys.exc_info()[0] is None)
+        assert set(job.scratch.glob('dataduck-*'))==before
+        assert workbook.is_file() and (root/'secondBI/secondBI.pbip').is_file()
+        print('Repeated HTML, cleaned workbook after Power BI, scratch cleanup and external Explorer passed',flush=True)
 
 if __name__=='__main__':
     import ctypes
